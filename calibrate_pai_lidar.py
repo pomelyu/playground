@@ -7,9 +7,11 @@ from pathlib import Path
 import DracoPy
 import numpy as np
 import pandas as pd
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation, Slerp
 
+ALGORITHMS = {"icp", "hand-eye"}
 LIDAR = "lidar_top_360fov"
 
 
@@ -141,14 +143,116 @@ def fit_lidar(scans, indices, initial):
     return pose, matches, "fitted"
 
 
-def calibrate_lidar(clip_dir, frame_counts, *, prior=None):
+def register_scan_pair(source, target, target_center):
+    """Fit a free rigid correction in world axes, centered on the target lidar."""
+    points, normals = source
+    target_points, target_normals = target
+    tree = cKDTree(target_points)
+    correction = np.eye(4)
+    for radius in (1.2, .9, .7, .6, .5, .5, .5, .5):
+        transformed = points @ correction[:3, :3].T + correction[:3, 3]
+        distances, nearest = tree.query(transformed, distance_upper_bound=radius)
+        indices = np.flatnonzero(np.isfinite(distances))
+        matched_normals = target_normals[nearest[indices]]
+        agreement = np.sum((normals[indices] @ correction[:3, :3].T) * matched_normals, axis=1)
+        differences = transformed[indices] - target_points[nearest[indices]]
+        residuals = np.sum(differences * matched_normals, axis=1)
+        is_valid = (abs(agreement) > .95) & (abs(residuals) < radius * .35)
+        if is_valid.sum() < 40:
+            return None
+        residuals = residuals[is_valid]
+        directions = matched_normals[is_valid]
+        offsets = transformed[indices[is_valid]] - target_center
+        jacobian = np.column_stack((np.cross(offsets, directions), directions))
+        weights = 1 / np.sqrt(1 + (residuals / .05) ** 2)
+        step, _, rank, _ = np.linalg.lstsq(jacobian * weights[:, None], -residuals * weights, rcond=1e-6)
+        if rank < 6:
+            return None
+        update = Rotation.from_rotvec(step[:3]).as_matrix()
+        correction[:3, :3] = update @ correction[:3, :3]
+        correction[:3, 3] = update @ (correction[:3, 3] - target_center) + target_center + step[3:]
+    return correction, len(residuals)
+
+
+def solve_hand_eye(vehicle_motions, lidar_motions, initial):
+    """Robustly solve A X = X B, scaling rotation and translation residuals separately."""
+    def make_pose(offset):
+        pose = initial.copy()
+        pose[:3, :3] = Rotation.from_rotvec(offset[:3]).as_matrix() @ initial[:3, :3]
+        pose[:3, 3] += offset[3:]
+        return pose
+
+    def compute_residuals(offset):
+        pose = make_pose(offset)
+        left = vehicle_motions @ pose
+        right = pose @ lidar_motions
+        mismatch = left[:, :3, :3] @ right[:, :3, :3].transpose(0, 2, 1)
+        angles = Rotation.from_matrix(mismatch).as_rotvec()
+        translation = left[:, :3, 3] - right[:, :3, 3]
+        return np.r_[angles.ravel() / np.radians(.1), translation.ravel() / .03]
+
+    solution = least_squares(compute_residuals, np.zeros(6), loss="soft_l1")
+    if not solution.success or np.linalg.matrix_rank(solution.jac, tol=1e-5) < 6:
+        return None
+    return make_pose(solution.x)
+
+
+def fit_hand_eye(scans, indices, initial):
+    pairs = select_pairs(indices, scans)
+    if not pairs:
+        return initial, 0, "single_spin"
+    # Use one actual return time per spin as its reference. Per-point poses
+    # deskew the scan; the initial extrinsic seeds pairwise registration.
+    references = {}
+    clouds = {}
+    for index in indices:
+        scan = scans[index]
+        if len(scan.points) < 40:
+            continue
+        reference = np.eye(4)
+        reference[:3, :3] = scan.rotations[0]
+        reference[:3, 3] = scan.positions[0]
+        references[index] = reference
+        normals = rotate_vectors(scan.rotations, scan.normals @ initial[:3, :3].T)
+        clouds[index] = transform_scan(scan, initial), normals
+
+    vehicle_motions, lidar_motions = [], []
+    matches = 0
+    for first, second in pairs:
+        if first not in clouds or second not in clouds:
+            continue
+        source = references[first]
+        target = references[second]
+        registration = register_scan_pair(clouds[first], clouds[second], (target @ initial)[:3, 3])
+        if registration is None:
+            continue
+        correction, count = registration
+        vehicle_motions.append(np.linalg.inv(target) @ source)
+        lidar_motions.append(np.linalg.inv(target @ initial) @ correction @ source @ initial)
+        matches += count
+    if len(vehicle_motions) < 2:
+        return initial, matches, "insufficient_pairs"
+    pose = solve_hand_eye(np.stack(vehicle_motions), np.stack(lidar_motions), initial)
+    if pose is None:
+        return initial, matches, "underdetermined"
+    return pose, matches, "fitted"
+
+
+def select_spin_indices(frame_counts, total):
+    count = total if frame_counts == "all" else int(frame_counts)
+    if not 1 <= count <= total:
+        raise ValueError(f"frame count must be between 1 and {total} or all")
+    return (np.linspace(0, total - 1, count).round().astype(int).tolist()
+            if count > 1 else [total // 2])
+
+
+def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None):
     """Estimate one lidar-to-vehicle matrix. Start from identity unless an experiment supplies a prior."""
     clip = Path(clip_dir)
     spins = read_table(clip / LIDAR / "pointclouds").sort_values("spin_start_timestamp")
-    if not 1 <= frame_counts <= len(spins):
-        raise ValueError(f"frame count must be between 1 and {len(spins)}")
-    indices = (np.linspace(0, len(spins) - 1, frame_counts).round().astype(int).tolist()
-               if frame_counts > 1 else [len(spins) // 2])
+    indices = select_spin_indices(frame_counts, len(spins))
+    if not set(algorithms) <= ALGORITHMS:
+        raise ValueError(f"Unknown algorithms: {algorithms}")
     dimensions = read_table(clip / "vehicle_dimensions").loc[clip.name]
     initial = np.eye(4) if prior is None else np.asarray(prior, dtype=float)
     if (initial.shape != (4, 4) or not np.isfinite(initial).all()
@@ -160,20 +264,30 @@ def calibrate_lidar(clip_dir, frame_counts, *, prior=None):
     interpolate_poses = build_motion_model(trajectory)
     scans = {index: prepare_scan(spins.iloc[index], dimensions, initial, interpolate_poses)
              for index in indices}
-    pose, matches, status = fit_lidar(scans, indices, initial)
-    return dict(spin_indices=indices, lidar_to_vehicle=pose.tolist(), matches=matches, status=status)
+    results = {}
+    for algorithm in algorithms:
+        solver = fit_lidar if algorithm == "icp" else fit_hand_eye
+        pose, matches, status = solver(scans, indices, initial)
+        results[algorithm] = dict(algorithm=algorithm, spin_indices=indices, lidar_to_vehicle=pose.tolist(),
+                                  matches=matches, status=status)
+    return results
+
+
+def calibrate_lidar(clip_dir, frame_counts, *, prior=None, algorithm="icp"):
+    return calibrate_algorithms(clip_dir, frame_counts, [algorithm], prior=prior)[algorithm]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--clip-dir", type=Path, required=True)
-    parser.add_argument("--frame-counts", type=int, required=True, help="Number of evenly sampled spins")
+    parser.add_argument("--algorithm", choices=sorted(ALGORITHMS), default="icp")
+    parser.add_argument("--frame-counts", required=True, help="Number of evenly sampled spins or all")
     args = parser.parse_args()
     try:
-        result = calibrate_lidar(args.clip_dir, args.frame_counts)
+        result = calibrate_lidar(args.clip_dir, args.frame_counts, algorithm=args.algorithm)
     except (ValueError, KeyError, OSError, StopIteration) as error:
         parser.error(f"Cannot calibrate {args.clip_dir}: {error or 'missing clip data'}")
-    payload = dict(clip=args.clip_dir.name, frame_counts=args.frame_counts, **result)
+    payload = dict(clip=args.clip_dir.name, frame_counts=len(result["spin_indices"]), **result)
     destination = Path("output/pai_lidar/calibration.json")
     destination.parent.mkdir(parents=True, exist_ok=True)
     output = json.dumps(payload, indent=2, allow_nan=False)

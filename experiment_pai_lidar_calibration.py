@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import DracoPy
@@ -9,7 +10,7 @@ import numpy as np
 import pandas as pd
 from scipy.spatial.transform import Rotation
 
-from calibrate_pai_lidar import LIDAR, calibrate_lidar, read_table
+from calibrate_pai_lidar import ALGORITHMS, LIDAR, calibrate_algorithms, read_table, select_spin_indices
 
 
 def build_pose(rotation, translation):
@@ -60,7 +61,9 @@ def estimate_ground_priors(clip, selections):
 def parse_arguments(parser):
     parser.add_argument("--clip", "--clip-dir", "--pai-clip", type=Path, required=True)
     parser.add_argument("--counts", "--frame-counts", "--frame_counts", nargs="+",
-                        type=int, default=[1, 10, 100])
+                        default=["1", "10", "100", "all"])
+    parser.add_argument("--algorithm", nargs="+", choices=sorted(ALGORITHMS), default=["icp", "hand-eye"])
+    parser.add_argument("--workers", type=int, default=1)
     # argparse normally stops at the first number with "--counts=1 10 100".
     arguments = []
     for argument in sys.argv[1:]:
@@ -89,36 +92,39 @@ def main():
     noise = generator.normal(size=(extrinsics.index.get_loc(LIDAR) + 1, 6))[-1]
     noisy = perturb_pose(truth, noise[:3] * args.rot_std, noise[3:] * args.trans_std)
     args.output.mkdir(parents=True, exist_ok=True)
+    total = len(read_table(args.clip / LIDAR / "pointclouds"))
+    try:
+        selections = {len(indices): indices for indices in
+                      (select_spin_indices(count, total) for count in args.counts)}
+    except ValueError as error:
+        parser.error(str(error))
+    ground_priors = estimate_ground_priors(args.clip, selections)
     records = []
     experiments = {}
-    for name, prior in {"noisy": noisy, "identity": np.eye(4)}.items():
-        print(f"Calibrating with {name} prior", flush=True)
-        try:
-            results = {count: calibrate_lidar(args.clip, count, prior=prior)
-                       for count in dict.fromkeys(args.counts)}
-        except ValueError as error:
-            parser.error(str(error))
-        (args.output / f"{name}.json").write_text(json.dumps({LIDAR: prior.tolist()}, indent=2))
-        experiments[name] = dict(prior=prior.tolist(), results=results)
-        records.append([name, 0, "initial", 0, *measure_error(prior, truth)])
-        for count, result in results.items():
-            errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth)
-            records.append([name, count, result["status"], result["matches"], *errors])
-    name = "identity+estimate_ground"
-    print(f"Calibrating with {name} prior", flush=True)
-    selections = {count: result["spin_indices"]
-                  for count, result in experiments["identity"]["results"].items()}
-    ground_priors = estimate_ground_priors(args.clip, selections)
-    results = {}
-    for count, prior in ground_priors.items():
-        records.append([name, count, "initial", 0, *measure_error(prior, truth)])
-        result = calibrate_lidar(args.clip, count, prior=prior)
-        results[count] = result
-        errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth)
-        records.append([name, count, result["status"], result["matches"], *errors])
-    experiments[name] = dict(priors={count: pose.tolist() for count, pose in ground_priors.items()},
-                             results=results)
-    report = pd.DataFrame(records, columns=["prior", "frames", "status", "matches",
+    jobs = []
+    for name, fixed_prior in {"noisy": noisy, "identity": np.eye(4), "identity+estimate_ground": None}.items():
+        priors = ground_priors if fixed_prior is None else dict.fromkeys(selections, fixed_prior)
+        experiments[name] = dict(priors={count: pose.tolist() for count, pose in priors.items()}, results={})
+        if fixed_prior is not None:
+            (args.output / f"{name}.json").write_text(json.dumps({LIDAR: fixed_prior.tolist()}, indent=2))
+            records.append([name, "baseline", 0, "initial", 0, *measure_error(fixed_prior, truth)])
+        for count, prior in priors.items():
+            if fixed_prior is None:
+                records.append([name, "baseline", count, "initial", 0, *measure_error(prior, truth)])
+            jobs.append((name, count, prior))
+
+    def run_comparison(job):
+        name, count, prior = job
+        print(f"Calibrating {name} with {count} spins", flush=True)
+        return calibrate_algorithms(args.clip, count, args.algorithm, prior=prior)
+
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        for (name, count, _), results in zip(jobs, executor.map(run_comparison, jobs)):
+            experiments[name]["results"][count] = results
+            for algorithm, result in results.items():
+                errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth)
+                records.append([name, algorithm, count, result["status"], result["matches"], *errors])
+    report = pd.DataFrame(records, columns=["prior", "algorithm", "frames", "status", "matches",
                                             "rotation_deg", "translation_m", "yaw_deg", "pitch_deg",
                                             "roll_deg", "dx_m", "dy_m", "dz_m"])
     report.to_csv(args.output / "errors.csv", index=False)
