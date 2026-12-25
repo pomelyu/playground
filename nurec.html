@@ -1,0 +1,431 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NuRec • Scene explorer</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:22px;max-width:1800px;background:#0c1118;color:#e6edf4;font:14px system-ui}
+header,section,nav,footer,.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{margin-bottom:18px}strong{font-size:21px;margin-right:auto}b{color:#58e2ca}
+select,button{background:#202c39;color:inherit;border:1px solid #344253;border-radius:7px;padding:9px;cursor:pointer;max-width:100%}
+button:hover{background:#364659}main{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+article,nav,details{border:1px solid #263442;background:#131d28;border-radius:12px;overflow:hidden}
+.bar{padding:12px 15px;font-weight:600;min-height:58px}.bar span{margin-right:auto}
+canvas{width:100%;height:clamp(400px,59vh,850px);background:#111b23;cursor:grab;touch-action:none;display:block}
+video{width:100%;display:block;background:#080c11}section,footer,nav,details{padding:15px}
+nav,details{margin-top:16px}input{accent-color:#58e2ca}input[type=range]{flex:1;min-width:100px}
+#play{background:#58e2ca;color:#081f22;font-weight:bold;width:78px}
+output,small,pre{font:13px monospace;color:#b6c7d7}summary{cursor:pointer}pre{overflow:auto;max-height:300px}
+footer{color:#aabac9}#status{color:#ffc679}label{white-space:nowrap}
+@media(max-width:900px){main{grid-template-columns:1fr}body{padding:10px}canvas{height:48vh}}
+#criticality{margin-top:16px}
+#parameters{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:16px;padding:0 16px 16px}
+#parameters label{display:grid;grid-template-columns:1fr auto;gap:6px}
+#parameters input{grid-area:2/1/3/3;width:100%}
+.scroll{overflow:auto;max-height:280px}
+table{width:100%;border-spacing:0;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{padding:8px 16px;border-bottom:1px solid #263442}
+th{position:sticky;top:0;background:#202c39}
+:is(td,th):nth-child(-n+2){text-align:left}
+td:nth-child(3){font-weight:bold;color:#ffb96b}
+.critical td:nth-child(3),.critical td:first-child,.critical{color:#ff687c}
+</style>
+<header><strong><b>NuRec</b> / Scene explorer</strong><select id="folders" aria-label="Scene folder"></select></header>
+<div id="status" role="status">Reading scene…</div>
+<main>
+<article>
+<div class="bar"><span>Bird’s-eye view</span><small id="scale"></small><button id="minus">−</button><button id="plus">+</button><button id="reset">Recenter</button></div>
+<canvas id="map"></canvas>
+</article>
+<article>
+<div class="bar"><span>Front wide · 120°</span><small id="clock"></small></div>
+<video muted playsinline preload="auto"></video>
+<section><b id="speed"></b><span id="count"></span></section>
+<section><label><input id="ground" type="checkbox" checked>Ground</label>
+<label><input id="roads" type="checkbox" checked>Roads</label>
+<label><input id="objects" type="checkbox" checked>Map objects</label>
+<label><input id="labels" type="checkbox" checked>Track labels</label>
+<label><input id="follow" type="checkbox" checked>Follow ego</label>
+<label><input id="egoUp" type="checkbox">Ego up</label></section>
+<footer><b>━ Ego path</b> ┄ Future <span style="color:#ffb96b">▰ Obstacle</span> <span class="critical">▰ Critical</span> → Heading · Drag to pan · Scroll to zoom</footer>
+</article>
+</main>
+<nav><button id="play" disabled>Play</button><input id="timeline" aria-label="Timestamp" type="range" min="0" step=".001" value="0" disabled><output id="time"></output>
+<select id="rate" aria-label="Playback speed"><option>0.25×</option><option>0.5×</option><option selected>1×</option><option>2×</option></select>
+<label><input type="checkbox" id="autoplay">Autoplay</label></nav>
+<article id="criticality">
+<div class="bar"><span>Object criticality</span><small>Highest score first · 0–1</small><button id="resetParameters">Reset parameters</button></div>
+<div id="parameters">
+<label>Distance D<input id="distance" type="range" min="1" max="150" value="30" data-unit=" m"><output></output></label>
+<label>Closest separation R<input id="separation" type="range" min="0.5" max="60" step="0.5" value="20" data-unit=" m"><output></output></label>
+<label>Time to closest approach T<input id="seconds" type="range" min="0.5" max="30" step="0.5" value="10" data-unit=" s"><output></output></label>
+<label>Highlight at or above<input id="threshold" type="range" min="0" max="1" step="0.01" value="0.9" data-unit=""><output></output></label>
+</div>
+<div class="scroll"><table>
+<thead><tr><th>Track</th><th>Class</th><th>Score</th><th>Distance (m)</th><th>Closest separation (m)</th><th>Time (s)</th></tr></thead>
+<tbody id="scores"></tbody>
+</table></div>
+<footer>— No future approach or no relative motion. * Unknown velocity receives 1. Scores assume constant velocity and are not collision probabilities.</footer>
+</article>
+<details><summary>Scene layers and archive contents</summary><pre id="inventory"></pre></details>
+<script>
+const findElement = id => document.getElementById(id)
+const canvas = findElement('map'), context = canvas.getContext('2d')
+const video = document.querySelector('video'), timeline = findElement('timeline')
+const folders = findElement('folders'), play = findElement('play')
+let scene, groundImage, startTime, duration, videoOffset, currentTime = 0
+let viewYaw = 0
+let zoom = 7, centerX = 0, centerY = 0, drag, isPlaying = false, lastTick, loadNumber = 0
+
+function samplePose(samples, timestamp, isTrack=false) {
+  let lower = 0, upper = samples.length - 1
+  if (isTrack && (timestamp < samples[0][0]-55000 || timestamp > samples[upper][0]+55000)) return
+  while (upper-lower > 1) {
+    const middle = (lower+upper) >> 1
+    if (samples[middle][0] <= timestamp) lower = middle
+    else upper = middle
+  }
+  const first = samples[lower], last = samples[upper], gap = last[0]-first[0]
+  if (isTrack && gap > 300000) {
+    if (Math.abs(timestamp-first[0]) < 55000) return first
+    if (Math.abs(timestamp-last[0]) < 55000) return last
+    return
+  }
+  const fraction = Math.max(0, Math.min(1,(timestamp-first[0])/(gap || 1)))
+  const pose = first.map((value,index) => value + fraction*(last[index]-value))
+  const angle = last[3]-first[3]
+  pose[3] = first[3]+fraction*Math.atan2(Math.sin(angle),Math.cos(angle))
+  return pose
+}
+
+function drawPath(points, color, width, fill, isDashed=false) {
+  context.beginPath()
+  for (const [east,north] of points) context.lineTo(east,north)
+  if (fill) {
+    context.closePath()
+    context.fillStyle = fill
+    context.fill()
+  }
+  if (color) {
+    context.setLineDash(isDashed ? [1.7,1.2] : [])
+    context.strokeStyle = color
+    context.lineWidth = width/zoom
+    context.stroke()
+  }
+}
+
+function drawFeature([layer,points,style,color]) {
+  if (['traffic_light','traffic_sign','pole'].includes(layer)) {
+    if (!findElement('objects').checked) return
+    context.fillStyle = {traffic_light:'#e7a5ff',traffic_sign:'#ffd76b',pole:'#92a7bb'}[layer]
+    context.beginPath()
+    context.arc(...points[0],3/zoom,0,2*Math.PI)
+    context.fill()
+    return
+  }
+  if (!findElement('roads').checked) return
+  switch(layer) {
+    case 'lane': drawPath(points,null,0,'#394855'); break
+    case 'lane_line': drawPath(points,color==='YELLOW'?'#ffc75d':'#bbc8d4',1.3,null,style.includes('DASHED')); break
+    case 'road_boundary': drawPath(points,'#8eb1b5',2); break
+    case 'wait_line': drawPath(points,'white',3); break
+    case 'intersection_area': drawPath(points,null,0,'#738aa32b'); break
+    case 'road_marking': case 'crosswalk': drawPath(points,'#d7e1e8',1,'#d7e1e84a'); break
+    default: drawPath(points,'#709b8f',1,'#294944')
+  }
+}
+
+const labelPositions = []
+function drawBox([timestamp,east,north,yaw,length,width], color, label, offset=0) {
+  context.save()
+  context.translate(east,north)
+  context.rotate(yaw)
+  context.translate(offset,0)
+  context.fillStyle = color+'55'
+  context.strokeStyle = color
+  context.lineWidth = 2/zoom
+  context.setLineDash([])
+  context.fillRect(-length/2,-width/2,length,width)
+  context.strokeRect(-length/2,-width/2,length,width)
+  const tip = length/2 + 10/zoom
+  drawPath([[0,0],[tip,0]],color,2)
+  drawPath([[tip-6/zoom,4/zoom],[tip,0],[tip-6/zoom,-4/zoom]],color,2)
+  context.restore()
+  if (label && findElement('labels').checked) {
+    context.save()
+    context.translate(east,north)
+    const anchor = context.getTransform()
+    context.setTransform(devicePixelRatio,0,0,devicePixelRatio,anchor.e,anchor.f)
+    context.font = '12px system-ui'
+    context.fillStyle = color
+    context.shadowColor = '#000'
+    context.shadowBlur = 3
+    const left = anchor.e/devicePixelRatio + 10
+    const top = anchor.f/devicePixelRatio
+    const right = left+context.measureText(label).width
+    const hasOverlap = labelPositions.some(position =>
+      Math.abs(position.top-top)<15 && position.left<right+4 && position.right>left-4)
+    if (!hasOverlap && left>=0 && right<=canvas.clientWidth && top>8 && top<canvas.clientHeight-6) {
+      context.fillText(label,10,4)
+      labelPositions.push({left,right,top})
+    }
+    context.restore()
+  }
+}
+
+// Ceccarelli & Montecchi, metrics_model, DetectionBox criticality.
+// Estimate planar velocity from neighboring NuRec poses, without crossing gaps.
+function estimateVelocity(samples, timestamp) {
+  let nearest = 0
+  while (nearest+1 < samples.length &&
+    Math.abs(samples[nearest+1][0]-timestamp) < Math.abs(samples[nearest][0]-timestamp)) nearest++
+  const current = samples[nearest]
+  const previous = samples[nearest-1], next = samples[nearest+1]
+  const first = previous && current[0]-previous[0]<=300000 ? previous : current
+  const last = next && next[0]-current[0]<=300000 ? next : current
+  if (last===first) return null
+  const seconds = (last[0]-first[0])/1e6
+  return [(last[1]-first[1])/seconds,(last[2]-first[2])/seconds]
+}
+
+function computeCriticality(ego, pose, egoVelocity, velocity, limits) {
+  const relativeX = pose[1]-ego[1], relativeY = pose[2]-ego[2]
+  const distance = Math.hypot(relativeX,relativeY)
+  // The reference assigns maximum criticality to unknown motion.
+  if (!velocity || !egoVelocity) return {score:1,distance,separation:null,seconds:null}
+  const speedX = velocity[0]-egoVelocity[0], speedY = velocity[1]-egoVelocity[1]
+  const speedSquared = speedX**2+speedY**2
+  const approachTime = speedSquared ? -(relativeX*speedX+relativeY*speedY)/speedSquared : -1
+  const seconds = approachTime>=0 ? approachTime : Infinity
+  const separation = approachTime>=0
+    ? Math.hypot(relativeX+seconds*speedX,relativeY+seconds*speedY) : Infinity
+  function computeComplement(value, limit) {
+    return Math.min(1,(value/limit)**2)
+  }
+  const score = 1-computeComplement(distance,limits.distance)
+    *computeComplement(separation,limits.separation)*computeComplement(seconds,limits.seconds)
+  return {score,distance,separation,seconds}
+}
+
+const limits = {}
+const parameterSliders = document.querySelectorAll('#parameters input')
+function updateLimits() {
+  for (const slider of parameterSliders) {
+    limits[slider.id] = slider.valueAsNumber
+    slider.nextElementSibling.textContent = slider.value + slider.dataset.unit
+  }
+}
+updateLimits()
+findElement('parameters').oninput = () => {updateLimits(); drawScene()}
+findElement('resetParameters').onclick = () => {
+  for (const slider of parameterSliders) slider.value = slider.defaultValue
+  updateLimits()
+  drawScene()
+}
+
+function drawObstacles(ego,timestamp) {
+  const egoVelocity = estimateVelocity(scene.ego,timestamp)
+  const ranked = []
+  for (const [id,track] of Object.entries(scene.tracks)) {
+    const pose = samplePose(track.samples,timestamp,true)
+    if (!pose) continue
+    const velocity = estimateVelocity(track.samples,timestamp)
+    const metrics = computeCriticality(ego,pose,egoVelocity,velocity,limits)
+    ranked.push({id,category:track.category,pose,...metrics})
+  }
+  ranked.sort((first,second)=>second.score-first.score || first.distance-second.distance)
+  const rows = findElement('scores')
+  let criticalCount = 0
+  function formatMetric(value) {
+    if (value===null) return 'Unknown'
+    return Number.isFinite(value) ? value.toFixed(2) : '—'
+  }
+  ranked.forEach(({id,category,pose,score,distance,separation,seconds},index)=>{
+    const isCritical = score>=limits.threshold
+    if (isCritical) criticalCount++
+    const color = isCritical ? '#ff687c' : '#ffb96b'
+    drawBox(pose,color,'#'+id+' · '+score.toFixed(3)+(seconds===null?'*':''))
+    const row = rows.rows[index] || rows.insertRow()
+    row.classList.toggle('critical',isCritical)
+    const values = ['#'+id,category,score.toFixed(4),... [distance,separation,seconds].map(formatMetric)]
+    values.forEach((value,column)=>{
+      const cell = row.cells[column] || row.insertCell()
+      if (cell.textContent!==value) cell.textContent=value
+    })
+  })
+  while (rows.rows.length>ranked.length) rows.deleteRow(-1)
+  findElement('count').textContent = ranked.length+' active obstacles · '+criticalCount+' critical'
+}
+
+function drawScene() {
+  const width = canvas.clientWidth, height = canvas.clientHeight
+  context.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0)
+  context.clearRect(0,0,width,height)
+  if (!scene) return
+  const timestamp = startTime + currentTime*1e6
+  const ego = samplePose(scene.ego,timestamp)
+  if (findElement('follow').checked) {
+    centerX = ego[1]
+    centerY = ego[2]
+  }
+  // Initial forward (+X) points up, left (+Y) points left.
+  context.translate(width/2,height/2)
+  context.transform(0,-zoom,-zoom,0,0,0)
+  viewYaw = findElement('egoUp').checked ? ego[3] : 0
+  context.rotate(-viewYaw)
+  context.translate(-centerX,-centerY)
+  if (findElement('ground').checked)
+    context.drawImage(groundImage,...scene.origin,groundImage.width/5,groundImage.height/5)
+  const radius = Math.max(width,height)/zoom
+  for (let east=Math.floor((centerX-radius)/10)*10;east<centerX+radius;east+=10)
+    drawPath([[east,centerY-radius],[east,centerY+radius]],'#ffffff10',1)
+  for (let north=Math.floor((centerY-radius)/10)*10;north<centerY+radius;north+=10)
+    drawPath([[centerX-radius,north],[centerX+radius,north]],'#ffffff10',1)
+  for (const feature of scene.features) drawFeature(feature)
+  const past = [], future = [ego.slice(1,3)]
+  for (const pose of scene.ego) (pose[0]<=timestamp ? past : future).push(pose.slice(1,3))
+  past.push(ego.slice(1,3))
+  drawPath(past,'#58e2ca',3)
+  drawPath(future,'#58e2ca',2,null,true)
+  labelPositions.length = 0
+  drawObstacles(ego,timestamp)
+  drawBox([...ego,...scene.box.dim],'#58e2ca','',scene.box.centroid[0])
+  const before = samplePose(scene.ego,timestamp-50000), after = samplePose(scene.ego,timestamp+50000)
+  const speed = Math.hypot(after[1]-before[1],after[2]-before[2])*3.6e6/(after[0]-before[0])
+  findElement('speed').textContent = speed.toFixed(1)+' km/h'
+  findElement('clock').textContent = Math.round(timestamp)+' µs'
+  findElement('scale').textContent = '10 m grid · '+zoom.toFixed(1)+' px/m'
+  findElement('time').textContent = currentTime.toFixed(3)+' / '+duration.toFixed(3)+' s'
+  timeline.value = currentTime
+}
+
+function shiftViewCenter(horizontal, vertical, factor) {
+  const cosine = Math.cos(viewYaw), sine = Math.sin(viewYaw)
+  centerX += (vertical*cosine-horizontal*sine)*factor
+  centerY += (vertical*sine+horizontal*cosine)*factor
+}
+
+function setZoom(value, horizontal=0, vertical=0) {
+  const previous = zoom
+  zoom = Math.min(70,Math.max(.5,value))
+  shiftViewCenter(horizontal,vertical,1/zoom-1/previous)
+  drawScene()
+}
+canvas.onwheel = event => {
+  event.preventDefault()
+  setZoom(zoom*Math.exp(-event.deltaY*.0015),event.offsetX-canvas.clientWidth/2,event.offsetY-canvas.clientHeight/2)
+}
+canvas.onpointerdown = event => {
+  canvas.setPointerCapture(event.pointerId)
+  drag = [event.clientX,event.clientY]
+}
+canvas.onpointermove = event => {
+  if (!drag) return
+  findElement('follow').checked = false
+  shiftViewCenter(event.clientX-drag[0],event.clientY-drag[1],1/zoom)
+  drag = [event.clientX,event.clientY]
+  drawScene()
+}
+canvas.onlostpointercapture = () => drag = null
+findElement('plus').onclick = () => setZoom(zoom*1.3)
+findElement('minus').onclick = () => setZoom(zoom/1.3)
+findElement('reset').onclick = () => {findElement('follow').checked=true; setZoom(7)}
+document.querySelectorAll('section input').forEach(input => input.onchange=drawScene)
+new ResizeObserver(() => {
+  canvas.width = canvas.clientWidth*devicePixelRatio
+  canvas.height = canvas.clientHeight*devicePixelRatio
+  drawScene()
+}).observe(canvas)
+
+function stopPlayback() {
+  isPlaying = false
+  video.pause()
+  play.textContent = 'Play'
+}
+function seekTime(seconds) {
+  currentTime = seconds
+  if (scene.videoStart !== null) video.currentTime = videoOffset+seconds
+  drawScene()
+}
+function updatePlayback(now) {
+  if (!isPlaying) return
+  currentTime = scene.videoStart === null
+    ? currentTime+(now-lastTick)*video.playbackRate/1000
+    : Math.max(0,video.currentTime-videoOffset)
+  lastTick = now
+  if (currentTime>=duration || video.ended) {
+    currentTime = duration
+    stopPlayback()
+    if (findElement('autoplay').checked) startPlayback()
+  }
+  drawScene()
+}
+function startPlayback() {
+  if (currentTime>=duration) seekTime(0)
+  isPlaying = true
+  play.textContent = 'Pause'
+  lastTick = performance.now()
+  if (scene.videoStart !== null) video.play().catch(error => {
+    if (error.name !== 'AbortError') {stopPlayback(); findElement('status').textContent=error.message}
+  })
+}
+setInterval(() => updatePlayback(performance.now()), 1000/30)
+play.onclick = () => isPlaying ? stopPlayback() : startPlayback()
+timeline.oninput = () => seekTime(Number(timeline.value))
+findElement('rate').onchange = event => video.playbackRate = parseFloat(event.target.value)
+findElement('autoplay').onchange = event => {
+  if (scene && event.target.checked && !isPlaying) startPlayback()
+}
+async function loadScene() {
+  const requestNumber = ++loadNumber
+  const base = '/scene/'+folders.selectedIndex+'/'
+  stopPlayback()
+  scene = null
+  findElement('scores').replaceChildren()
+  findElement('count').textContent = ''
+  drawScene()
+  video.removeAttribute('src')
+  video.load()
+  play.disabled = timeline.disabled = true
+  findElement('inventory').textContent = ''
+  findElement('status').textContent = 'Reading scene…'
+  try {
+    const data = await (await fetch(base+'data')).json()
+    if (data.error) throw Error(data.error)
+    const image = new Image()
+    image.src = base+'ground'
+    await image.decode()
+    if (requestNumber !== loadNumber) return
+    scene = data
+    groundImage = image
+    startTime = scene.ego[0][0]
+    duration = (scene.ego.at(-1)[0]-startTime)/1e6
+    timeline.max = duration
+    videoOffset = (startTime-scene.videoStart)/1e6
+    findElement('status').textContent = scene.videoStart===null ? 'No front-wide MP4 · BEV only' : ''
+    if (scene.videoStart!==null) video.src = base+'video'
+    video.playbackRate = parseFloat(findElement('rate').value)
+    const counts = new Map()
+    for (const [layer] of scene.features) counts.set(layer,(counts.get(layer)||0)+1)
+    findElement('inventory').textContent = [Object.keys(scene.tracks).length+' tracks',
+      ...Array.from(counts,([layer,count])=>layer+'  '+count),
+      '','Purple • traffic light    Gold • sign    Gray • pole','','USDZ files',...scene.files].join('\n')
+    findElement('follow').checked = true
+    zoom = 7
+    seekTime(0)
+    play.disabled = timeline.disabled = false
+    if (findElement('autoplay').checked) startPlayback()
+  } catch(error) {
+    if (requestNumber===loadNumber) findElement('status').textContent = error.message
+  }
+}
+video.onerror = () => {stopPlayback(); findElement('status').textContent='Cannot decode video. Try a browser with H.264 support.'}
+folders.onchange = loadScene
+fetch('/scenes').then(response=>response.json()).then(paths=>{
+  for (const path of paths) {
+    const parts = path.split('/')
+    if (parts.at(-1)===parts.at(-2)+'.usdz') parts.pop()
+    folders.add(new Option(parts.join('/'),path))
+  }
+  loadScene()
+})
+</script>
