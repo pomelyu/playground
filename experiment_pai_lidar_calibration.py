@@ -62,7 +62,7 @@ def parse_arguments(parser):
     parser.add_argument("--clip", "--clip-dir", "--pai-clip", type=Path, required=True)
     parser.add_argument("--counts", "--frame-counts", "--frame_counts", nargs="+",
                         default=["1", "10", "100", "all"])
-    parser.add_argument("--algorithm", nargs="+", choices=sorted(ALGORITHMS), default=["icp", "hand-eye"])
+    parser.add_argument("--algorithm", nargs="+", choices=sorted(ALGORITHMS), default=["icp", "hand-eye", "entropy"])
     parser.add_argument("--workers", type=int, default=1)
     # argparse normally stops at the first number with "--counts=1 10 100".
     arguments = []
@@ -107,10 +107,10 @@ def main():
         experiments[name] = dict(priors={count: pose.tolist() for count, pose in priors.items()}, results={})
         if fixed_prior is not None:
             (args.output / f"{name}.json").write_text(json.dumps({LIDAR: fixed_prior.tolist()}, indent=2))
-            records.append([name, "baseline", 0, "initial", 0, *measure_error(fixed_prior, truth)])
+            records.append([name, "baseline", 0, "initial", 0, *measure_error(fixed_prior, truth), None])
         for count, prior in priors.items():
             if fixed_prior is None:
-                records.append([name, "baseline", count, "initial", 0, *measure_error(prior, truth)])
+                records.append([name, "baseline", count, "initial", 0, *measure_error(prior, truth), None])
             jobs.append((name, count, prior))
 
     def run_comparison(job):
@@ -123,10 +123,10 @@ def main():
             experiments[name]["results"][count] = results
             for algorithm, result in results.items():
                 errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth)
-                records.append([name, algorithm, count, result["status"], result["matches"], *errors])
+                records.append([name, algorithm, count, result["status"], result["matches"], *errors, result.get("shared_voxels")])
     report = pd.DataFrame(records, columns=["prior", "algorithm", "frames", "status", "matches",
                                             "rotation_deg", "translation_m", "yaw_deg", "pitch_deg",
-                                            "roll_deg", "dx_m", "dy_m", "dz_m"])
+                                            "roll_deg", "dx_m", "dy_m", "dz_m", "shared_voxels"])
     report.to_csv(args.output / "errors.csv", index=False)
     payload = dict(clip=args.clip.name, seed=args.seed, trans_std=args.trans_std, rot_std=args.rot_std,
                    truth=truth.tolist(), experiments=experiments)

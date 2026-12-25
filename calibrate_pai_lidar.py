@@ -1,4 +1,4 @@
-"""Refine a static lidar-to-vehicle pose using per-return egomotion and point-to-plane ICP."""
+"""Refine a static lidar-to-vehicle pose using ICP, hand-eye calibration or voxel entropy."""
 import argparse
 import json
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation, Slerp
 
-ALGORITHMS = {"icp", "hand-eye"}
+
 LIDAR = "lidar_top_360fov"
 
 
@@ -238,6 +238,84 @@ def fit_hand_eye(scans, indices, initial):
     return pose, matches, "fitted"
 
 
+def group_entropy_voxels(world, spin_ids, width, shift):
+    """Keep cells containing enough points and at least two different spins."""
+    cells = np.floor(world / width + shift).astype(np.int64)
+    cells -= cells.min(axis=0)
+    keys = np.ravel_multi_index(cells.T, cells.max(axis=0) + 1)
+    _, groups, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    # Spin IDs increase with input order, so the first and last identify overlap.
+    first = np.full(len(counts), spin_ids.max())
+    last = np.full(len(counts), spin_ids.min())
+    np.minimum.at(first, groups, spin_ids)
+    np.maximum.at(last, groups, spin_ids)
+    is_shared = (counts >= 8) & (first != last)
+    selected = np.flatnonzero(is_shared[groups])
+    return selected, np.cumsum(is_shared)[groups[selected]] - 1, counts[is_shared]
+
+
+def center_by_voxel(values, groups, counts):
+    totals = np.zeros((len(counts), values.shape[1]))
+    for column in range(values.shape[1]):
+        totals[:, column] = np.bincount(groups, weights=values[:, column], minlength=len(counts))
+    return values - (totals / counts[:, None])[groups]
+
+
+def compute_entropy_step(points, rotations, world, groups, counts, noise):
+    """Minimize sum(n/2 * log det(cov + noise² I)) for fixed voxel membership.
+
+    The tangent upper bound of log det gives a weighted least-squares step
+    with the inverse covariance of each voxel as its precision matrix.
+    """
+    centered = center_by_voxel(world, groups, counts)
+    products = centered[:, :, None] * centered[:, None, :]
+    covariance = np.stack([np.bincount(groups, weights=component)
+                           for component in products.reshape(-1, 9).T], axis=1).reshape(-1, 3, 3)
+    covariance /= counts[:, None, None]
+    precision = np.linalg.inv(covariance + noise**2 * np.eye(3))
+    # Derivatives of R_ego (R_lidar p + t_lidar) for a left rotation update.
+    angular = np.cross(points[:, None, :], rotations)
+    jacobian = np.concatenate((angular, rotations), axis=2)
+    jacobian = center_by_voxel(jacobian.reshape(-1, 18), groups, counts).reshape(-1, 3, 6)
+    weighted = precision[groups] @ jacobian
+    information = weighted.reshape(-1, 6).T @ jacobian.reshape(-1, 6)
+    gradient = weighted.reshape(-1, 6).T @ centered.ravel()
+    step, _, rank, _ = np.linalg.lstsq(information, -gradient, rcond=1e-10)
+    return step if rank == 6 else None
+
+
+def fit_entropy(scans, indices, initial):
+    """Minimize local Gaussian differential entropy without frame-pair matching."""
+    if len(indices) < 2:
+        return initial, 0, "single_spin"
+    # Scan points have already been shuffled deterministically. Limit peak memory.
+    limit = 180000 // len(indices)
+    samples = [scans[index] for index in indices]
+    points = np.concatenate([scan.points[:limit] for scan in samples])
+    rotations = np.concatenate([scan.rotations[:limit] for scan in samples])
+    positions = np.concatenate([scan.positions[:limit] for scan in samples])
+    spin_ids = np.repeat(np.arange(len(samples)), [min(limit, len(scan.points)) for scan in samples])
+    if len(points) < 100:
+        return initial, 0, "insufficient_overlap"
+    pose = initial.copy()
+    for iteration, width in enumerate((2., 2., 1.5, 1.5, 1., 1., .75, .75, .5, .5)):
+        rotated = points @ pose[:3, :3].T
+        world = rotate_vectors(rotations, rotated + pose[:3, 3]) + positions
+        selected, groups, counts = group_entropy_voxels(world, spin_ids, width, .5 * (iteration % 2))
+        if len(counts) < 10 or len(selected) < 100:
+            return initial, len(counts), "insufficient_overlap"
+        step = compute_entropy_step(rotated[selected], rotations[selected], world[selected],
+                                    groups, counts, .02 * width)
+        if step is None:
+            return initial, len(counts), "underdetermined"
+        pose[:3, :3] = Rotation.from_rotvec(step[:3]).as_matrix() @ pose[:3, :3]
+        pose[:3, 3] += step[3:]
+    return pose, len(counts), "fitted"
+
+
+ALGORITHMS = {"icp": fit_lidar, "hand-eye": fit_hand_eye, "entropy": fit_entropy}
+
+
 def select_spin_indices(frame_counts, total):
     count = total if frame_counts == "all" else int(frame_counts)
     if not 1 <= count <= total:
@@ -251,7 +329,7 @@ def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None):
     clip = Path(clip_dir)
     spins = read_table(clip / LIDAR / "pointclouds").sort_values("spin_start_timestamp")
     indices = select_spin_indices(frame_counts, len(spins))
-    if not set(algorithms) <= ALGORITHMS:
+    if not set(algorithms) <= ALGORITHMS.keys():
         raise ValueError(f"Unknown algorithms: {algorithms}")
     dimensions = read_table(clip / "vehicle_dimensions").loc[clip.name]
     initial = np.eye(4) if prior is None else np.asarray(prior, dtype=float)
@@ -266,10 +344,12 @@ def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None):
              for index in indices}
     results = {}
     for algorithm in algorithms:
-        solver = fit_lidar if algorithm == "icp" else fit_hand_eye
-        pose, matches, status = solver(scans, indices, initial)
+        solver = ALGORITHMS[algorithm]
+        pose, support_count, status = solver(scans, indices, initial)
         results[algorithm] = dict(algorithm=algorithm, spin_indices=indices, lidar_to_vehicle=pose.tolist(),
-                                  matches=matches, status=status)
+                                  matches=support_count if algorithm != "entropy" else None, status=status)
+        if algorithm == "entropy":
+            results[algorithm]["shared_voxels"] = support_count
     return results
 
 
