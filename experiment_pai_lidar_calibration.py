@@ -25,21 +25,62 @@ def perturb_pose(matrix, degrees, metres):
     return build_pose(rotation, matrix[:3, 3] + metres)
 
 
-def measure_error(matrix, reference):
+SPHERE_RADII = (10, 30, 60)
+RANGE_EDGES = (3, 10, 20, 30, 50, 65)
+RMSE_COLUMNS = [f"sphere_rmse_{radius}m_m" for radius in SPHERE_RADII] + [
+    "range_stratified_rmse_3_65m_uniform_m"
+]
+
+
+def accumulate_range_moments(points, moments):
+    """Accumulate sums of [x,y,z,1] outer products in half-open 3D range bins."""
+    coordinates = np.asarray(points, dtype=float)
+    squared_ranges = np.einsum("ij,ij->i", coordinates, coordinates)
+    bins = np.searchsorted(np.square(RANGE_EDGES), squared_ranges, side="right")
+    for index, moment in enumerate(moments, start=1):
+        selected = coordinates[bins == index]
+        moment[:3, :3] += selected.T @ selected
+        total = selected.sum(axis=0)
+        moment[:3, 3] += total
+        moment[3, :3] += total
+        moment[3, 3] += len(selected)
+
+
+def compute_displacement_rmse(matrix, reference, moments):
+    """Exact sphere and uniform-band displacement RMSE in metres."""
+    difference = matrix[:3] - reference[:3]
+    translation_squared = np.sum(difference[:, 3] ** 2)
+    rotation_factor = np.sum(difference[:, :3] ** 2) / 3
+    spheres = np.sqrt(translation_squared + np.square(SPHERE_RADII) * rotation_factor)
+    # Each band contributes equally, retaining real directions and cross terms.
+    counts = moments[:, 3, 3]
+    if np.any(counts == 0):
+        raise ValueError("Uniform range RMSE requires points in every 3–65 m band")
+    sums = np.einsum("ij,bjk,ik->b", difference, moments, difference)
+    return [*spheres, np.sqrt(max(0., np.mean(sums / counts)))]
+
+
+def measure_error(matrix, reference, moments):
     """Signed ZYX angles of estimated rotation times inverse truth, and vehicle-frame offsets."""
     rotation = Rotation.from_matrix(matrix[:3, :3] @ reference[:3, :3].T)
     translation = matrix[:3, 3] - reference[:3, 3]
-    return [np.degrees(rotation.magnitude()), np.linalg.norm(translation),
+    return [*compute_displacement_rmse(matrix, reference, moments),
+            np.degrees(rotation.magnitude()), np.linalg.norm(translation),
             *rotation.as_euler("ZYX", degrees=True), *translation]
 
 
-def estimate_ground_priors(clip, selections):
-    """Initialize only Z using the median nearby pavement height for each selection."""
+def prepare_evaluation(clip, selections):
+    """Score on the full clip. Only selected spins contribute to each ground prior."""
     dimensions = read_table(clip / "vehicle_dimensions").loc[clip.name]
     spins = read_table(clip / LIDAR / "pointclouds").sort_values("spin_start_timestamp")
     heights = {}
-    for index in sorted(set().union(*selections.values())):
+    moments = np.zeros((len(RANGE_EDGES) - 1, 4, 4))
+    selected_indices = set().union(*selections.values())
+    for index in range(len(spins)):
         points = DracoPy.decode(spins.iloc[index].draco_encoded_pointcloud).points
+        accumulate_range_moments(points, moments)
+        if index not in selected_indices:
+            continue
         lateral = np.abs(points[:, 1])
         is_near_road = ((np.abs(points[:, 0]) < dimensions.length)
                         & (lateral > dimensions.width / 2 + .25)
@@ -55,7 +96,7 @@ def estimate_ground_priors(clip, selections):
         prior = np.eye(4)
         prior[2, 3] = np.median(samples)
         priors[count] = prior
-    return priors
+    return priors, moments
 
 
 def parse_arguments(parser):
@@ -98,7 +139,7 @@ def main():
                       (select_spin_indices(count, total) for count in args.counts)}
     except ValueError as error:
         parser.error(str(error))
-    ground_priors = estimate_ground_priors(args.clip, selections)
+    ground_priors, moments = prepare_evaluation(args.clip, selections)
     records = []
     experiments = {}
     jobs = []
@@ -107,10 +148,10 @@ def main():
         experiments[name] = dict(priors={count: pose.tolist() for count, pose in priors.items()}, results={})
         if fixed_prior is not None:
             (args.output / f"{name}.json").write_text(json.dumps({LIDAR: fixed_prior.tolist()}, indent=2))
-            records.append([name, "baseline", 0, "initial", 0, *measure_error(fixed_prior, truth), None])
+            records.append([name, "baseline", 0, "initial", 0, *measure_error(fixed_prior, truth, moments), None])
         for count, prior in priors.items():
             if fixed_prior is None:
-                records.append([name, "baseline", count, "initial", 0, *measure_error(prior, truth), None])
+                records.append([name, "baseline", count, "initial", 0, *measure_error(prior, truth, moments), None])
             jobs.append((name, count, prior))
 
     def run_comparison(job):
@@ -122,14 +163,19 @@ def main():
         for (name, count, _), results in zip(jobs, executor.map(run_comparison, jobs)):
             experiments[name]["results"][count] = results
             for algorithm, result in results.items():
-                errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth)
+                errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth, moments)
                 records.append([name, algorithm, count, result["status"], result["matches"], *errors, result.get("shared_voxels")])
     report = pd.DataFrame(records, columns=["prior", "algorithm", "frames", "status", "matches",
-                                            "rotation_deg", "translation_m", "yaw_deg", "pitch_deg",
+                                            *RMSE_COLUMNS, "rotation_deg", "translation_m", "yaw_deg", "pitch_deg",
                                             "roll_deg", "dx_m", "dy_m", "dz_m", "shared_voxels"])
     report.to_csv(args.output / "errors.csv", index=False)
     payload = dict(clip=args.clip.name, seed=args.seed, trans_std=args.trans_std, rot_std=args.rot_std,
-                   truth=truth.tolist(), experiments=experiments)
+                   truth=truth.tolist(), experiments=experiments,
+                   evaluation=dict(sphere_radii_m=SPHERE_RADII, range_edges_m=RANGE_EDGES,
+                                   range_weighting="uniform", spins=total,
+                                   points_per_band=moments[:, 3, 3].astype(int).tolist(),
+                                   metrics=report[["prior", "algorithm", "frames", "status", *RMSE_COLUMNS]]
+                                   .to_dict(orient="records")))
     (args.output / "results.json").write_text(json.dumps(payload, indent=2))
     print(report.to_string(index=False))
 
