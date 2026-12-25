@@ -2,6 +2,7 @@
 import argparse
 import json
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import DracoPy
@@ -110,6 +111,24 @@ def compute_constraints(source, target, source_world, target_world, pose, radius
     return jacobian[is_consistent], residuals[is_consistent]
 
 
+def linearize_icp(scans, pairs, pose, radius):
+    world = {index: transform_scan(scans[index], pose) for index in scans}
+    information = np.zeros((6, 6))
+    gradient = np.zeros(6)
+    matches = 0
+    for first, second in pairs:
+        jacobian, residuals = compute_constraints(
+            scans[first], scans[second], world[first], world[second], pose, radius)
+        if len(residuals) < 40:
+            continue
+        weights = 1 / (1 + (residuals / .05) ** 2)
+        weighted = jacobian.T * weights
+        information += weighted @ jacobian
+        gradient += weighted @ residuals
+        matches += len(residuals)
+    return information, gradient, matches
+
+
 def fit_lidar(scans, indices, initial):
     pairs = select_pairs(indices, scans)
     if not pairs:
@@ -118,20 +137,7 @@ def fit_lidar(scans, indices, initial):
     # Prior scales limit drift in weakly observed directions, especially height.
     scales = np.array([np.radians(.5)] * 3 + [.05] * 3)
     for radius in (1.2, .9, .7, .6, .5, .5, .5, .5):
-        world = {index: transform_scan(scans[index], pose) for index in indices}
-        information = np.zeros((6, 6))
-        gradient = np.zeros(6)
-        matches = 0
-        for first, second in pairs:
-            jacobian, residuals = compute_constraints(
-                scans[first], scans[second], world[first], world[second], pose, radius)
-            if len(residuals) < 40:
-                continue
-            weights = 1 / (1 + (residuals / .05) ** 2)
-            weighted = jacobian.T * weights
-            information += weighted @ jacobian
-            gradient += weighted @ residuals
-            matches += len(residuals)
+        information, gradient, matches = linearize_icp(scans, pairs, pose, radius)
         if matches < 100:
             return initial, matches, "insufficient_overlap"
         offset = np.r_[Rotation.from_matrix(pose[:3, :3] @ initial[:3, :3].T).as_rotvec(),
@@ -174,33 +180,45 @@ def register_scan_pair(source, target, target_center):
     return correction, len(residuals)
 
 
+def update_pose(initial, offset):
+    pose = initial.copy()
+    pose[:3, :3] = Rotation.from_rotvec(offset[:3]).as_matrix() @ initial[:3, :3]
+    pose[:3, 3] += offset[3:]
+    return pose
+
+
+def compute_motion_residuals(offset, vehicle_motions, lidar_motions, initial):
+    pose = update_pose(initial, offset)
+    left = vehicle_motions @ pose
+    right = pose @ lidar_motions
+    mismatch = left[:, :3, :3] @ right[:, :3, :3].transpose(0, 2, 1)
+    angles = Rotation.from_matrix(mismatch).as_rotvec()
+    translation = left[:, :3, 3] - right[:, :3, 3]
+    return np.r_[angles.ravel() / np.radians(.1), translation.ravel() / .03]
+
+
 def solve_hand_eye(vehicle_motions, lidar_motions, initial):
-    """Robustly solve A X = X B, scaling rotation and translation residuals separately."""
-    def make_pose(offset):
-        pose = initial.copy()
-        pose[:3, :3] = Rotation.from_rotvec(offset[:3]).as_matrix() @ initial[:3, :3]
-        pose[:3, 3] += offset[3:]
-        return pose
-
-    def compute_residuals(offset):
-        pose = make_pose(offset)
-        left = vehicle_motions @ pose
-        right = pose @ lidar_motions
-        mismatch = left[:, :3, :3] @ right[:, :3, :3].transpose(0, 2, 1)
-        angles = Rotation.from_matrix(mismatch).as_rotvec()
-        translation = left[:, :3, 3] - right[:, :3, 3]
-        return np.r_[angles.ravel() / np.radians(.1), translation.ravel() / .03]
-
-    solution = least_squares(compute_residuals, np.zeros(6), loss="soft_l1")
+    solution = least_squares(compute_motion_residuals, np.zeros(6), loss="soft_l1",
+                             args=(vehicle_motions, lidar_motions, initial))
     if not solution.success or np.linalg.matrix_rank(solution.jac, tol=1e-5) < 6:
         return None
-    return make_pose(solution.x)
+    return update_pose(initial, solution.x)
 
 
-def fit_hand_eye(scans, indices, initial):
-    pairs = select_pairs(indices, scans)
-    if not pairs:
-        return initial, 0, "single_spin"
+def linearize_hand_eye(vehicle_motions, lidar_motions, pose):
+    """Soft-L1 IRLS in the same local coordinates as the entropy update."""
+    def evaluate(offset):
+        return compute_motion_residuals(offset, vehicle_motions, lidar_motions, pose)
+
+    residuals = evaluate(np.zeros(6))
+    epsilon = 1e-6
+    jacobian = np.column_stack([(evaluate(delta) - evaluate(-delta)) / (2 * epsilon)
+                                for delta in epsilon * np.eye(6)])
+    weighted = jacobian.T / np.sqrt(1 + residuals**2)
+    return weighted @ jacobian, weighted @ residuals
+
+
+def estimate_motion_pairs(scans, indices, initial, pairs):
     # Use one actual return time per spin as its reference. Per-point poses
     # deskew the scan; the initial extrinsic seeds pairwise registration.
     references = {}
@@ -230,9 +248,17 @@ def fit_hand_eye(scans, indices, initial):
         vehicle_motions.append(np.linalg.inv(target) @ source)
         lidar_motions.append(np.linalg.inv(target @ initial) @ correction @ source @ initial)
         matches += count
+    return np.asarray(vehicle_motions), np.asarray(lidar_motions), matches
+
+
+def fit_hand_eye(scans, indices, initial):
+    pairs = select_pairs(indices, scans)
+    if not pairs:
+        return initial, 0, "single_spin"
+    vehicle_motions, lidar_motions, matches = estimate_motion_pairs(scans, indices, initial, pairs)
     if len(vehicle_motions) < 2:
         return initial, matches, "insufficient_pairs"
-    pose = solve_hand_eye(np.stack(vehicle_motions), np.stack(lidar_motions), initial)
+    pose = solve_hand_eye(vehicle_motions, lidar_motions, initial)
     if pose is None:
         return initial, matches, "underdetermined"
     return pose, matches, "fitted"
@@ -261,7 +287,7 @@ def center_by_voxel(values, groups, counts):
     return values - (totals / counts[:, None])[groups]
 
 
-def compute_entropy_step(points, rotations, world, groups, counts, noise):
+def linearize_entropy(points, rotations, world, groups, counts, noise):
     """Minimize sum(n/2 * log det(cov + noise² I)) for fixed voxel membership.
 
     The tangent upper bound of log det gives a weighted least-squares step
@@ -280,14 +306,26 @@ def compute_entropy_step(points, rotations, world, groups, counts, noise):
     weighted = precision[groups] @ jacobian
     information = weighted.reshape(-1, 6).T @ jacobian.reshape(-1, 6)
     gradient = weighted.reshape(-1, 6).T @ centered.ravel()
-    step, _, rank, _ = np.linalg.lstsq(information, -gradient, rcond=1e-10)
-    return step if rank == 6 else None
+    return information, gradient
 
 
-def fit_entropy(scans, indices, initial):
-    """Minimize local Gaussian differential entropy without frame-pair matching."""
+def fit_entropy(scans, indices, initial, *, joint_with=None):
+    """One shared pose update per scale. Joint modes use mean losses per
+    point and per motion or correspondence, without a separate pose prior.
+    """
+    matches = 0 if joint_with else None
+
+    def report(pose, voxels, status):
+        return pose, dict(matches=matches, shared_voxels=voxels), status
+
     if len(indices) < 2:
-        return initial, 0, "single_spin"
+        return report(initial, 0, "single_spin")
+    if joint_with:
+        pairs = select_pairs(indices, scans)
+    if joint_with == "hand-eye":
+        vehicle_motions, lidar_motions, matches = estimate_motion_pairs(scans, indices, initial, pairs)
+        if len(vehicle_motions) < 2:
+            return report(initial, 0, "insufficient_pairs")
     # Scan points have already been shuffled deterministically. Limit peak memory.
     limit = 180000 // len(indices)
     samples = [scans[index] for index in indices]
@@ -296,24 +334,43 @@ def fit_entropy(scans, indices, initial):
     positions = np.concatenate([scan.positions[:limit] for scan in samples])
     spin_ids = np.repeat(np.arange(len(samples)), [min(limit, len(scan.points)) for scan in samples])
     if len(points) < 100:
-        return initial, 0, "insufficient_overlap"
+        return report(initial, 0, "insufficient_overlap")
     pose = initial.copy()
     for iteration, width in enumerate((2., 2., 1.5, 1.5, 1., 1., .75, .75, .5, .5)):
         rotated = points @ pose[:3, :3].T
         world = rotate_vectors(rotations, rotated + pose[:3, 3]) + positions
         selected, groups, counts = group_entropy_voxels(world, spin_ids, width, .5 * (iteration % 2))
         if len(counts) < 10 or len(selected) < 100:
-            return initial, len(counts), "insufficient_overlap"
-        step = compute_entropy_step(rotated[selected], rotations[selected], world[selected],
-                                    groups, counts, .02 * width)
-        if step is None:
-            return initial, len(counts), "underdetermined"
-        pose[:3, :3] = Rotation.from_rotvec(step[:3]).as_matrix() @ pose[:3, :3]
-        pose[:3, 3] += step[3:]
-    return pose, len(counts), "fitted"
+            return report(initial, len(counts), "insufficient_overlap")
+        information, gradient = linearize_entropy(rotated[selected], rotations[selected], world[selected],
+                                                  groups, counts, .02 * width)
+        if joint_with:
+            if joint_with == "hand-eye":
+                extra_information, extra_gradient = linearize_hand_eye(vehicle_motions, lidar_motions, pose)
+                scale = len(vehicle_motions)
+            else:
+                radius = (1.2, .9, .7, .6, .5, .5, .5, .5, .5, .5)[iteration]
+                extra_information, extra_gradient, matches = linearize_icp(scans, pairs, pose, radius)
+                if matches < 100:
+                    return report(initial, len(counts), "insufficient_overlap")
+                # Express ICP distances in units of its 5 cm Cauchy scale.
+                scale = matches * .05**2
+            information = information / len(selected) + extra_information / scale
+            gradient = gradient / len(selected) + extra_gradient / scale
+        step, _, rank, _ = np.linalg.lstsq(information, -gradient, rcond=1e-10)
+        if rank < 6:
+            return report(initial, len(counts), "underdetermined")
+        pose = update_pose(pose, step)
+    return report(pose, len(counts), "fitted")
 
 
-ALGORITHMS = {"icp": fit_lidar, "hand-eye": fit_hand_eye, "entropy": fit_entropy}
+ALGORITHMS = {
+    "icp": fit_lidar,
+    "hand-eye": fit_hand_eye,
+    "entropy": fit_entropy,
+    "hand-eye-entropy-joint": partial(fit_entropy, joint_with="hand-eye"),
+    "icp-entropy-joint": partial(fit_entropy, joint_with="icp"),
+}
 
 
 def select_spin_indices(frame_counts, total):
@@ -345,11 +402,11 @@ def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None):
     results = {}
     for algorithm in algorithms:
         solver = ALGORITHMS[algorithm]
-        pose, support_count, status = solver(scans, indices, initial)
+        pose, support, status = solver(scans, indices, initial)
+        if not isinstance(support, dict):
+            support = dict(matches=support)
         results[algorithm] = dict(algorithm=algorithm, spin_indices=indices, lidar_to_vehicle=pose.tolist(),
-                                  matches=support_count if algorithm != "entropy" else None, status=status)
-        if algorithm == "entropy":
-            results[algorithm]["shared_voxels"] = support_count
+                                  status=status, **support)
     return results
 
 

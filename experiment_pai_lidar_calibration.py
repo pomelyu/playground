@@ -62,7 +62,7 @@ def parse_arguments(parser):
     parser.add_argument("--clip", "--clip-dir", "--pai-clip", type=Path, required=True)
     parser.add_argument("--counts", "--frame-counts", "--frame_counts", nargs="+",
                         default=["1", "10", "100", "all"])
-    parser.add_argument("--algorithm", nargs="+", choices=sorted(ALGORITHMS), default=["icp", "hand-eye", "entropy"])
+    parser.add_argument("--algorithm", nargs="+", choices=sorted(ALGORITHMS), default=list(ALGORITHMS))
     parser.add_argument("--workers", type=int, default=1)
     # argparse normally stops at the first number with "--counts=1 10 100".
     arguments = []
