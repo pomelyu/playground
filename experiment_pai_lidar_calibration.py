@@ -32,6 +32,28 @@ RMSE_COLUMNS = [f"sphere_rmse_{radius}m_m" for radius in SPHERE_RADII] + [
 ]
 
 
+ERROR_COLUMNS = [*RMSE_COLUMNS, "rotation_deg", "translation_m", "yaw_deg", "pitch_deg",
+                 "roll_deg", "dx_m", "dy_m", "dz_m"]
+RMSE_PAIRS = [label for metric in RMSE_COLUMNS for label in (f"before_{metric}", metric)]
+
+
+def add_initial_errors(report):
+    """Pair each estimate with its initial errors, including count-specific ground priors."""
+    keys = (["clip"] if "clip" in report else []) + ["prior", "frames"]
+    baseline = report.loc[report.status == "initial"].set_index(keys)
+    if not baseline.index.is_unique:
+        raise ValueError("Duplicate initial errors for a calibration configuration")
+    lookup = report[keys].copy()
+    lookup.loc[lookup.prior.isin(["identity", "noisy"]), "frames"] = 0
+    initial = baseline.reindex(pd.MultiIndex.from_frame(lookup))[ERROR_COLUMNS]
+    if initial.isna().any().any():
+        raise ValueError("Missing initial errors for a calibration configuration")
+    paired = report.copy()
+    for metric in ERROR_COLUMNS:
+        paired.insert(paired.columns.get_loc(metric), f"before_{metric}", initial[metric].to_numpy())
+    return paired
+
+
 def accumulate_range_moments(points, moments):
     """Accumulate sums of [x,y,z,1] outer products in half-open 3D range bins."""
     coordinates = np.asarray(points, dtype=float)
@@ -154,6 +176,11 @@ def main():
                 records.append([name, "baseline", count, "initial", 0, *measure_error(prior, truth, moments), None])
             jobs.append((name, count, prior))
 
+    columns = ["prior", "algorithm", "frames", "status", "matches", *ERROR_COLUMNS, "shared_voxels"]
+    print("Before calibration (RMSE in metres, frames=0 applies to all counts)", flush=True)
+    print(pd.DataFrame(records, columns=columns)[["prior", "frames", *RMSE_COLUMNS]]
+          .to_string(index=False), flush=True)
+
     def run_comparison(job):
         name, count, prior = job
         print(f"Calibrating {name} with {count} spins", flush=True)
@@ -165,19 +192,17 @@ def main():
             for algorithm, result in results.items():
                 errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth, moments)
                 records.append([name, algorithm, count, result["status"], result["matches"], *errors, result.get("shared_voxels")])
-    report = pd.DataFrame(records, columns=["prior", "algorithm", "frames", "status", "matches",
-                                            *RMSE_COLUMNS, "rotation_deg", "translation_m", "yaw_deg", "pitch_deg",
-                                            "roll_deg", "dx_m", "dy_m", "dz_m", "shared_voxels"])
+    report = add_initial_errors(pd.DataFrame(records, columns=columns))
     report.to_csv(args.output / "errors.csv", index=False)
     payload = dict(clip=args.clip.name, seed=args.seed, trans_std=args.trans_std, rot_std=args.rot_std,
                    truth=truth.tolist(), experiments=experiments,
                    evaluation=dict(sphere_radii_m=SPHERE_RADII, range_edges_m=RANGE_EDGES,
                                    range_weighting="uniform", spins=total,
                                    points_per_band=moments[:, 3, 3].astype(int).tolist(),
-                                   metrics=report[["prior", "algorithm", "frames", "status", *RMSE_COLUMNS]]
+                                   metrics=report[["prior", "algorithm", "frames", "status", *RMSE_PAIRS]]
                                    .to_dict(orient="records")))
     (args.output / "results.json").write_text(json.dumps(payload, indent=2))
-    print(report.to_string(index=False))
+    print(report[["prior", "algorithm", "frames", "status", *RMSE_PAIRS]].to_string(index=False))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PAI · LiDAR 外參校正實驗</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#162e41;font:14px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,.hero{max-width:1220px;margin:auto;padding:24px 30px}header{background:#102939;color:white;border-top:4px solid #54d7c3}
+.hero,.row,.filters{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.hero,.row{justify-content:space-between}
+small{color:#648092;font-size:12px}.hero small{color:#78e0cd;letter-spacing:2px;font-weight:700}
+h1,h2,p{margin:0}h1{font-size:28px;margin:4px 0}h2{font-size:19px}.hero p{color:#bdcfdb}
+button,select{font:inherit;color:inherit;border:1px solid #cfdae1;border-radius:7px;background:white;padding:7px 12px;cursor:pointer}
+button:hover,select:hover{border-color:#0d9283}.primary{background:#69e2cd;color:#103644;border:0;font-weight:650;padding:11px 17px}
+section{background:white;border:1px solid #dde5eb;border-radius:12px;padding:20px;margin-bottom:20px}
+.filters{margin:15px 0;gap:10px}label{display:grid;gap:4px;color:#476579;font-size:12px}select{color:#16354a;font-size:14px;max-width:100%}
+.scroll{overflow:auto}table{width:100%;border-collapse:separate;border-spacing:0;white-space:nowrap;text-align:right;font-size:13px}
+th,td{padding:8px 12px;border-bottom:1px solid #e9eff3}th{background:#f1f5f7;color:#476174;font-weight:600;position:sticky;top:0;z-index:1}
+td:first-child,th:first-child,.left{text-align:left}#matrix td{padding:6px 12px}#matrix td[scope]{font-weight:650;background:#f8fafb;border-right:1px solid #dee7ed}
+#matrix button{font:inherit;color:inherit;border:none;background:none;padding:0;width:100%;text-align:right;display:block}
+#matrix td.value{border-left:2px solid white;min-width:108px}#matrix td.value:hover{outline:2px solid #0c8378;outline-offset:-2px}
+.note{color:#506d7d;font-size:13px;margin-top:12px}.warning{color:#a54e04;font-weight:700}
+#records{max-height:600px}#records tr:hover td{background:#f6fbfc}#records th button{padding:0;background:none;border:none}
+#records summary{cursor:pointer;color:#096c69}#records details[open]{white-space:normal}
+#records details table{margin:8px 0}#records details th{position:static}#records details td{text-align:right}
+.badge{color:#08584f;background:#def5ec;border-radius:6px;padding:3px 8px}.bad{color:#9d4600;background:#fff0d8}
+#legend{display:inline-block;width:88px;height:10px;background:linear-gradient(90deg,#daf4ef,#408d8c,#11465c);border-radius:4px}
+@media(max-width:700px){main,.hero{padding:16px 10px}section{padding:12px}h1{font-size:23px}th,td,#matrix td{padding:6px}label{max-width:100%}}
+</style>
+<header><div class="hero"><div><small>PAI　 /　 LIDAR CALIBRATION</small><h1>LiDAR 外參校正實驗</h1><p id="overview"></p></div>
+<button class="primary" id="download">↓　下載完整 CSV</button></div></header>
+<main>
+<section>
+<div class="row"><h2>校正誤差比較</h2><small>低　<span id="legend"></span>　高　 ·　單位 cm</small></div>
+<div class="filters">
+<label>資料片段<select id="scope"></select></label>
+<label>評估指標<select id="metric"></select></label>
+<label>顯示方式<select id="stage"><option value="after">校正後</option><option value="before">校正前</option><option value="both">校正前 → 校正後</option></select></label>
+</div>
+<div class="scroll"><table id="matrix"></table></div>
+<p class="note">點選數值查看對應實驗。深色代表誤差較大，色階採對數尺度。<span class="warning">†</span> 表示至少一個片段配對或重疊不足，結果沿用初始值。單幀僅顯示先驗。</p>
+<p class="note">跨片段 RMSE 將各片段的均方誤差等權平均後開根號。分層 RMSE 使用每段全部幀的回波，3–10、10–20、20–30、30–50、50–65 m 各占 20%。</p>
+</section>
+<section id="detail">
+<div class="row"><h2>逐筆結果　<small id="count" aria-live="polite"></small></h2>
+<div><button id="reset">清除篩選</button> <button id="export">↓　下載篩選 CSV</button></div></div>
+<div class="filters" id="filters"></div>
+<p class="note" id="summary"></p>
+<div class="scroll" id="records"><table><thead id="head"></thead><tbody id="body"></tbody></table></div>
+<p class="note">點選欄名排序，展開「明細」查看六軸誤差。固定先驗的基準列以 0 幀表示，地面先驗依幀數分別估算。畫面距離為 cm，CSV 保留原始公尺與度數。</p>
+</section>
+</main>
+<script type="application/json" id="data"><!--ROWS--></script>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const [columns,...raw]=JSON.parse(el('data').textContent);
+const rows=raw.map(values=>Object.fromEntries(columns.map((key,i)=>[key,values[i]])));
+const unique=key=>[...new Set(rows.map(row=>row[key]))];
+const names={identity:'Identity','identity+estimate_ground':'Identity + Ground',noisy:'Noisy',baseline:'Baseline',
+ icp:'ICP','hand-eye':'Hand-Eye',entropy:'Entropy','hand-eye-entropy-joint':'Hand-Eye + Entropy','icp-entropy-joint':'ICP + Entropy',
+ initial:'初始值',fitted:'已擬合',single_spin:'單幀',insufficient_overlap:'重疊不足',insufficient_pairs:'配對不足',underdetermined:'約束不足'};
+const label=value=>names[value]||value;
+const escapeText=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const metrics={'range_stratified_rmse_3_65m_uniform_m':'分層 RMSE · 3–65 m','sphere_rmse_10m_m':'Sphere RMSE · 10 m','sphere_rmse_30m_m':'Sphere RMSE · 30 m','sphere_rmse_60m_m':'Sphere RMSE · 60 m'};
+const clips=unique('clip'), priors=unique('prior'), algorithms=unique('algorithm').filter(x=>x!='baseline');
+const frames=unique('frames').filter(x=>x!='0').sort((a,b)=>a-b);
+const failed=row=>!['single_spin','initial','fitted'].includes(row.status);
+const format=value=>Number(value).toFixed(2);
+const clipName=value=>value.slice(0,6);
+const addOption=(select,key,title)=>select.add(new Option(title,key));
+el('overview').textContent=clips.length+' 個片段　/　'+algorithms.length+' 種演算法　/　'+priors.length+' 種先驗　/　'+rows.length+' 筆紀錄';
+addOption(el('scope'),'','全部片段 · 等權 RMSE');
+clips.forEach(clip=>addOption(el('scope'),clip,clipName(clip)));
+Object.entries(metrics).forEach(([key,title])=>addOption(el('metric'),key,title));
+const filters={clip:'片段',prior:'先驗',algorithm:'演算法',frames:'幀數',status:'狀態'};
+for(const [key,title] of Object.entries(filters)){
+ const field=document.createElement('label'),select=document.createElement('select');
+ field.textContent=title;select.id=key;field.append(select);el('filters').append(field);
+ addOption(select,'','全部');
+ const values=unique(key);if(key=='frames')values.sort((a,b)=>a-b);
+ values.forEach(value=>addOption(select,value,key=='clip'?clipName(value):label(value)));
+ select.onchange=renderRecords;
+}
+function renderMatrix(){
+ const subset=rows.filter(row=>!el('scope').value||row.clip===el('scope').value);
+ const cells=[];
+ let html='<thead><tr><th>先驗</th><th class="left">演算法</th>'+frames.map(frame=>'<th>'+frame+' 幀</th>').join('')+'</tr></thead><tbody>';
+ for(const prior of priors)for(const [index,algorithm] of algorithms.entries()){
+  html+='<tr>'+(index?'':'<td scope="rowgroup" rowspan="'+algorithms.length+'">'+escapeText(label(prior))+'</td>')+'<td class="left">'+escapeText(label(algorithm))+'</td>';
+  for(const frame of frames){
+   const group=subset.filter(row=>row.prior===prior&&row.algorithm===algorithm&&row.frames===frame);
+   if(!group.length){html+='<td>—</td>';continue}
+   const rms=prefix=>100*Math.sqrt(group.reduce((sum,row)=>sum+Number(row[prefix+el('metric').value])**2,0)/group.length);
+   const before=rms('before_'),after=rms(''),stage=el('stage').value;
+   const value=stage=='before'?before:after;
+   const text=(stage=='both'?format(before)+' → ':'')+format(value)+(group.some(failed)?' †':'');
+   const tooltip='校正前 '+format(before)+' cm → 校正後 '+format(after)+' cm，成功擬合 '+group.filter(r=>r.status=='fitted').length+'/'+group.length;
+   html+='<td class="value"><button title="'+tooltip+'">'+text+'</button></td>';
+   cells.push({prior,algorithm,frames:frame,value});
+  }
+  html+='</tr>';
+ }
+ el('matrix').innerHTML=html+'</tbody>';
+ const logs=cells.map(cell=>Math.log1p(cell.value)),low=Math.min(...logs),span=Math.max(...logs)-low||1;
+ document.querySelectorAll('#matrix .value').forEach((td,index)=>{
+  const fraction=(logs[index]-low)/span,cell=cells[index];
+  td.style.backgroundColor='hsl('+(169+27*fraction)+' 54% '+(92-71*fraction)+'%)';
+  td.style.color=fraction>.60?'white':'#102939';
+  td.firstChild.onclick=()=>{
+   for(const key in filters)el(key).value=key=='clip'?el('scope').value:cell[key]||'';
+   renderRecords();el('detail').scrollIntoView();
+  };
+ });
+}
+let visible=[],order='',direction=1;
+const headings={clip:'片段',prior:'先驗',algorithm:'演算法',frames:'幀數',status:'狀態',...metrics};
+function details(row){
+ const values={rotation_deg:'總旋轉 °',translation_m:'總平移 cm',yaw_deg:'Yaw °',pitch_deg:'Pitch °',roll_deg:'Roll °',dx_m:'ΔX cm',dy_m:'ΔY cm',dz_m:'ΔZ cm'};
+ let html='<details><summary>明細</summary><small>'+escapeText(row.clip)+'</small><table><tr><th>項目</th><th>前</th><th>後</th></tr>';
+ for(const [key,title] of Object.entries(values)){
+  const factor=key.endsWith('_m')?100:1;
+  html+='<tr><td>'+title+'</td><td>'+(row['before_'+key]*factor).toFixed(4)+'</td><td>'+(row[key]*factor).toFixed(4)+'</td></tr>';
+ }
+ return html+'</table>匹配點 '+escapeText(row.matches||'—')+' · 共享體素 '+escapeText(row.shared_voxels||'—')+'</details>';
+}
+function renderRecords(){
+ visible=rows.filter(row=>Object.keys(filters).every(key=>!el(key).value||row[key]===el(key).value));
+ if(order)visible.sort((a,b)=>direction*(order in metrics||order=='frames'?a[order]-b[order]:a[order].localeCompare(b[order])));
+ el('count').textContent=visible.length+' / '+rows.length;
+ el('export').disabled=!visible.length;
+ el('summary').textContent='已擬合 '+visible.filter(row=>row.status=='fitted').length+'　·　退回初始值 '+visible.filter(failed).length+'　·　RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序';
+ el('head').innerHTML='<tr><th>外參</th>'+Object.entries(headings).map(([key,title])=>'<th><button data-key="'+key+'">'+title+(order==key?(direction>0?' ↑':' ↓'):'')+'</button></th>').join('')+'</tr>';
+ el('head').querySelectorAll('button').forEach(button=>button.onclick=()=>{
+  const key=button.dataset.key;direction=order==key?-direction:1;order=key;renderRecords();
+ });
+ el('body').innerHTML=visible.map(row=>'<tr><td>'+details(row)+'</td>'+Object.keys(headings).map(key=>{
+  if(key in metrics)return '<td>'+format(row['before_'+key]*100)+' → <b>'+format(row[key]*100)+'</b></td>';
+  const text=escapeText(key=='clip'?clipName(row.clip):label(row[key]));
+  return '<td>'+(key=='status'?'<span class="badge '+(failed(row)?'bad':'')+'">'+text+'</span>':text)+'</td>';
+ }).join('')+'</tr>').join('')||'<tr><td colspan="10">沒有符合條件的結果，請清除篩選。</td></tr>';
+ el('records').scrollTop=0;
+}
+function downloadCsv(records,filename){
+ const quote=value=>'"'+value.replaceAll('"','""')+'"';
+ const csv=[columns,...records.map(row=>columns.map(key=>row[key]))].map(line=>line.map(quote).join(',')).join('\r\n');
+ const link=document.createElement('a');
+ link.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));link.download=filename;
+ link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+}
+el('download').onclick=()=>downloadCsv(rows,'all_errors.csv');
+el('export').onclick=()=>downloadCsv(visible,'filtered_errors.csv');
+el('reset').onclick=()=>{for(const key in filters)el(key).value='';order='';renderRecords()};
+for(const key of ['scope','stage','metric'])el(key).onchange=renderMatrix;
+renderMatrix();renderRecords();
+</script>
+</html>
