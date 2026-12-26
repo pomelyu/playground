@@ -26,7 +26,7 @@ td:first-child,th:first-child,.left{text-align:left}#matrix td{padding:6px 12px}
 #legend{display:inline-block;width:88px;height:10px;background:linear-gradient(90deg,#daf4ef,#408d8c,#11465c);border-radius:4px}
 @media(max-width:700px){main,.hero{padding:16px 10px}section{padding:12px}h1{font-size:23px}th,td,#matrix td{padding:6px}label{max-width:100%}}
 </style>
-<header><div class="hero"><div><small>PAI　 /　 LIDAR CALIBRATION</small><h1>LiDAR 外參校正實驗</h1><p id="overview"></p></div>
+<header><div class="hero"><div><small id="brand">PAI　 /　 LIDAR CALIBRATION</small><h1>LiDAR 外參校正實驗</h1><p id="overview"></p></div>
 <button class="primary" id="download">↓　下載完整 CSV</button></div></header>
 <main>
 <section>
@@ -37,8 +37,8 @@ td:first-child,th:first-child,.left{text-align:left}#matrix td{padding:6px 12px}
 <label>顯示方式<select id="stage"><option value="after">校正後</option><option value="before">校正前</option><option value="both">校正前 → 校正後</option></select></label>
 </div>
 <div class="scroll"><table id="matrix"></table></div>
-<p class="note">點選數值查看對應實驗。深色代表誤差較大，色階採對數尺度。<span class="warning">†</span> 表示至少一個片段配對或重疊不足，結果沿用初始值。單幀僅顯示先驗。</p>
-<p class="note">跨片段 RMSE 將各片段的均方誤差等權平均後開根號。分層 RMSE 使用每段全部幀的回波，3–10、10–20、20–30、30–50、50–65 m 各占 20%。</p>
+<p class="note" id="matrixNote">點選數值查看對應實驗。深色代表誤差較大，色階採對數尺度。<span class="warning">†</span> 表示至少一個片段配對或重疊不足，結果沿用初始值。單幀僅顯示先驗。</p>
+<p class="note" id="rangeNote">跨片段 RMSE 將各片段的均方誤差等權平均後開根號。分層 RMSE 使用每段全部幀的回波，3–10、10–20、20–30、30–50、50–65 m 各占 20%。</p>
 </section>
 <section id="detail">
 <div class="row"><h2>逐筆結果　<small id="count" aria-live="polite"></small></h2>
@@ -46,7 +46,7 @@ td:first-child,th:first-child,.left{text-align:left}#matrix td{padding:6px 12px}
 <div class="filters" id="filters"></div>
 <p class="note" id="summary"></p>
 <div class="scroll" id="records"><table><thead id="head"></thead><tbody id="body"></tbody></table></div>
-<p class="note">點選欄名排序，展開「明細」查看六軸誤差。固定先驗的基準列以 0 幀表示，地面先驗依幀數分別估算。畫面距離為 cm，CSV 保留原始公尺與度數。</p>
+<p class="note" id="detailsNote">點選欄名排序，展開「明細」查看六軸誤差。固定先驗的基準列以 0 幀表示，地面先驗依幀數分別估算。畫面距離為 cm，CSV 保留原始公尺與度數。</p>
 </section>
 </main>
 <script type="application/json" id="data"><!--ROWS--></script>
@@ -56,23 +56,33 @@ const el=id=>document.getElementById(id);
 const [columns,...raw]=JSON.parse(el('data').textContent);
 const rows=raw.map(values=>Object.fromEntries(columns.map((key,i)=>[key,values[i]])));
 const unique=key=>[...new Set(rows.map(row=>row[key]))];
-const names={identity:'Identity','identity+estimate_ground':'Identity + Ground',noisy:'Noisy',baseline:'Baseline',
+const isCamera=columns.includes('camera');
+const dimension=isCamera?'camera':'algorithm', dimensionTitle=isCamera?'相機':'演算法';
+if(isCamera){
+ document.title=document.querySelector('h1').textContent='相機外參校正實驗';
+ el('brand').textContent='PAI　 /　 CAMERA CALIBRATION';
+ el('stage').value='both';
+ el('matrixNote').textContent='點選數值查看對應相機與幀數。深色代表誤差較大，色階採對數尺度。';
+ el('rangeNote').textContent='固定原始 LiDAR 外參，將全片回波轉至各相機的離線參考座標系，包含視野外點。分層 RMSE 的 3–10、10–20、20–30、30–50、50–65 m 各占 20%。球面 RMSE 代表各半徑上的均勻方向。';
+ el('detailsNote').textContent='0 幀為初始值。點選欄名排序，展開明細查看六軸誤差。距離顯示為 cm，CSV 使用公尺與度。';
+}
+const names={raw:'Raw',estimated:'已估計',identity:'Identity','identity+estimate_ground':'Identity + Ground',noisy:'Noisy',baseline:'Baseline',
  icp:'ICP','hand-eye':'Hand-Eye',entropy:'Entropy','hand-eye-entropy-joint':'Hand-Eye + Entropy','icp-entropy-joint':'ICP + Entropy',
  initial:'初始值',fitted:'已擬合',single_spin:'單幀',insufficient_overlap:'重疊不足',insufficient_pairs:'配對不足',underdetermined:'約束不足'};
 const label=value=>names[value]||value;
 const escapeText=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const metrics={'range_stratified_rmse_3_65m_uniform_m':'分層 RMSE · 3–65 m','sphere_rmse_10m_m':'Sphere RMSE · 10 m','sphere_rmse_30m_m':'Sphere RMSE · 30 m','sphere_rmse_60m_m':'Sphere RMSE · 60 m'};
-const clips=unique('clip'), priors=unique('prior'), algorithms=unique('algorithm').filter(x=>x!='baseline');
+const clips=unique('clip'), priors=unique('prior'), algorithms=unique(dimension).filter(x=>x!='baseline');
 const frames=unique('frames').filter(x=>x!='0').sort((a,b)=>a-b);
-const failed=row=>!['single_spin','initial','fitted'].includes(row.status);
+const failed=row=>!['single_spin','initial','fitted','estimated'].includes(row.status);
 const format=value=>Number(value).toFixed(2);
 const clipName=value=>value.slice(0,6);
 const addOption=(select,key,title)=>select.add(new Option(title,key));
-el('overview').textContent=clips.length+' 個片段　/　'+algorithms.length+' 種演算法　/　'+priors.length+' 種先驗　/　'+rows.length+' 筆紀錄';
+el('overview').textContent=clips.length+' 個片段　/　'+algorithms.length+(isCamera?' 台相機　/　':' 種演算法　/　')+priors.length+' 種先驗　/　'+rows.length+' 筆紀錄';
 addOption(el('scope'),'','全部片段 · 等權 RMSE');
 clips.forEach(clip=>addOption(el('scope'),clip,clipName(clip)));
 Object.entries(metrics).forEach(([key,title])=>addOption(el('metric'),key,title));
-const filters={clip:'片段',prior:'先驗',algorithm:'演算法',frames:'幀數',status:'狀態'};
+const filters={clip:'片段',prior:'先驗',[dimension]:dimensionTitle,frames:'幀數',status:'狀態'};
 for(const [key,title] of Object.entries(filters)){
  const field=document.createElement('label'),select=document.createElement('select');
  field.textContent=title;select.id=key;field.append(select);el('filters').append(field);
@@ -84,19 +94,19 @@ for(const [key,title] of Object.entries(filters)){
 function renderMatrix(){
  const subset=rows.filter(row=>!el('scope').value||row.clip===el('scope').value);
  const cells=[];
- let html='<thead><tr><th>先驗</th><th class="left">演算法</th>'+frames.map(frame=>'<th>'+frame+' 幀</th>').join('')+'</tr></thead><tbody>';
+ let html='<thead><tr><th>先驗</th><th class="left">'+dimensionTitle+'</th>'+frames.map(frame=>'<th>'+frame+' 幀</th>').join('')+'</tr></thead><tbody>';
  for(const prior of priors)for(const [index,algorithm] of algorithms.entries()){
   html+='<tr>'+(index?'':'<td scope="rowgroup" rowspan="'+algorithms.length+'">'+escapeText(label(prior))+'</td>')+'<td class="left">'+escapeText(label(algorithm))+'</td>';
   for(const frame of frames){
-   const group=subset.filter(row=>row.prior===prior&&row.algorithm===algorithm&&row.frames===frame);
+   const group=subset.filter(row=>row.prior===prior&&row[dimension]===algorithm&&row.frames===frame);
    if(!group.length){html+='<td>—</td>';continue}
    const rms=prefix=>100*Math.sqrt(group.reduce((sum,row)=>sum+Number(row[prefix+el('metric').value])**2,0)/group.length);
    const before=rms('before_'),after=rms(''),stage=el('stage').value;
    const value=stage=='before'?before:after;
    const text=(stage=='both'?format(before)+' → ':'')+format(value)+(group.some(failed)?' †':'');
-   const tooltip='校正前 '+format(before)+' cm → 校正後 '+format(after)+' cm，成功擬合 '+group.filter(r=>r.status=='fitted').length+'/'+group.length;
+   const tooltip='校正前 '+format(before)+' cm → 校正後 '+format(after)+' cm'+(isCamera?'':'，成功擬合 '+group.filter(r=>r.status=='fitted').length+'/'+group.length);
    html+='<td class="value"><button title="'+tooltip+'">'+text+'</button></td>';
-   cells.push({prior,algorithm,frames:frame,value});
+   cells.push({prior,[dimension]:algorithm,frames:frame,value});
   }
   html+='</tr>';
  }
@@ -113,7 +123,7 @@ function renderMatrix(){
  });
 }
 let visible=[],order='',direction=1;
-const headings={clip:'片段',prior:'先驗',algorithm:'演算法',frames:'幀數',status:'狀態',...metrics};
+const headings={clip:'片段',prior:'先驗',[dimension]:dimensionTitle,frames:'幀數',status:'狀態',...metrics};
 function details(row){
  const values={rotation_deg:'總旋轉 °',translation_m:'總平移 cm',yaw_deg:'Yaw °',pitch_deg:'Pitch °',roll_deg:'Roll °',dx_m:'ΔX cm',dy_m:'ΔY cm',dz_m:'ΔZ cm'};
  let html='<details><summary>明細</summary><small>'+escapeText(row.clip)+'</small><table><tr><th>項目</th><th>前</th><th>後</th></tr>';
@@ -121,6 +131,7 @@ function details(row){
   const factor=key.endsWith('_m')?100:1;
   html+='<tr><td>'+title+'</td><td>'+(row['before_'+key]*factor).toFixed(4)+'</td><td>'+(row[key]*factor).toFixed(4)+'</td></tr>';
  }
+ if(isCamera)return html+'</table></details>';
  return html+'</table>匹配點 '+escapeText(row.matches||'—')+' · 共享體素 '+escapeText(row.shared_voxels||'—')+'</details>';
 }
 function renderRecords(){
@@ -128,7 +139,7 @@ function renderRecords(){
  if(order)visible.sort((a,b)=>direction*(order in metrics||order=='frames'?a[order]-b[order]:a[order].localeCompare(b[order])));
  el('count').textContent=visible.length+' / '+rows.length;
  el('export').disabled=!visible.length;
- el('summary').textContent='已擬合 '+visible.filter(row=>row.status=='fitted').length+'　·　退回初始值 '+visible.filter(failed).length+'　·　RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序';
+ el('summary').textContent=isCamera?'RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序':'已擬合 '+visible.filter(row=>row.status=='fitted').length+'　·　退回初始值 '+visible.filter(failed).length+'　·　RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序';
  el('head').innerHTML='<tr><th>外參</th>'+Object.entries(headings).map(([key,title])=>'<th><button data-key="'+key+'">'+title+(order==key?(direction>0?' ↑':' ↓'):'')+'</button></th>').join('')+'</tr>';
  el('head').querySelectorAll('button').forEach(button=>button.onclick=()=>{
   const key=button.dataset.key;direction=order==key?-direction:1;order=key;renderRecords();

@@ -1,4 +1,4 @@
-"""Build a self-contained LiDAR experiment report beside all_errors.csv."""
+"""Build a self-contained calibration report beside a LiDAR or camera experiment CSV."""
 import argparse
 import csv
 import json
@@ -10,7 +10,7 @@ def build_report(csv_path):
         rows = list(csv.reader(source))
     if len(rows) < 2 or any(len(row) != len(rows[0]) for row in rows):
         raise ValueError("Expected a nonempty rectangular all_errors.csv")
-    template = Path(__file__).with_name("lidar_report.template.html").read_text(encoding="utf-8")
+    template = Path(__file__).with_name("calibration_report.template.html").read_text(encoding="utf-8")
     data = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
     destination = csv_path.with_suffix(".html")
     destination.write_text(template.replace("<!--ROWS-->", data), encoding="utf-8")
