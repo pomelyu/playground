@@ -29,6 +29,12 @@ td:first-child,th:first-child,.left{text-align:left}#matrix td{padding:6px 12px}
 <header><div class="hero"><div><small id="brand">PAI　 /　 LIDAR CALIBRATION</small><h1>LiDAR 外參校正實驗</h1><p id="overview"></p></div>
 <button class="primary" id="download">↓　下載完整 CSV</button></div></header>
 <main>
+<section id="comparison" hidden>
+<div class="row"><h2>Edge-only vs. Joint　校正方法比較</h2>
+<label>比較指標<select id="compareMetric"></select></label></div>
+<div class="scroll"><table id="comparisonTable"></table></div>
+<p class="note">改善率以 Edge-only 為基準，正值表示誤差降低。旋轉與平移使用各相機的平均誤差，RMSE 使用各相機均方誤差的等權平均再開根號。達上限表示尚未確認收斂。</p>
+</section>
 <section>
 <div class="row"><h2>校正誤差比較</h2><small>低　<span id="legend"></span>　高　 ·　單位 cm</small></div>
 <div class="filters">
@@ -91,6 +97,37 @@ for(const [key,title] of Object.entries(filters)){
  values.forEach(value=>addOption(select,value,key=='clip'?clipName(value):label(value)));
  select.onchange=renderRecords;
 }
+const hasComparison=isCamera && columns.includes('edge_rotation_deg');
+if(hasComparison){
+ el('comparison').hidden=false;
+ const choices={...metrics,rotation_deg:'旋轉誤差',translation_m:'平移誤差'};
+ for(const [key,title] of Object.entries(choices))addOption(el('compareMetric'),key,title);
+ addOption(el('stage'),'edge','Edge-only → Joint');
+ el('compareMetric').onchange=renderComparison;
+ renderComparison();
+}
+function renderComparison(){
+ const key=el('compareMetric').value;
+ const isAngle=key==='rotation_deg',unit=isAngle?'°':' cm';
+ const display=value=>value.toFixed(isAngle?3:2)+unit;
+ const status={iteration_limit:'達上限',converged:'已收斂',edge_only:'僅邊緣'};
+ let html='<thead><tr><th>先驗</th><th>幀數</th><th>初始值</th><th>Edge-only</th><th>Joint</th><th>改善率</th><th>Joint 狀態</th></tr></thead><tbody>';
+ for(const prior of priors)for(const frame of frames){
+  const group=rows.filter(row=>row.prior===prior&&row.frames===frame);
+  if(!group.length)continue;
+  function aggregate(prefix){
+   const values=group.map(row=>Number(row[prefix+key])*(isAngle?1:100));
+   const mean=values.reduce((sum,value)=>sum+(key in metrics?value**2:value),0)/values.length;
+   return key in metrics?Math.sqrt(mean):mean;
+  }
+  const initial=aggregate('before_'),edge=aggregate('edge_'),joint=aggregate('');
+  const change=edge?100*(edge-joint)/edge:null;
+  const text=change===null?'—':(change>0?'+':'')+change.toFixed(1)+'%';
+  const state=group[0].joint_status;
+  html+='<tr><td>'+escapeText(label(prior))+'</td><td>'+Number(frame)+'</td><td>'+display(initial)+'</td><td>'+display(edge)+'</td><td><b>'+display(joint)+'</b></td><td><span class="badge '+(change<0?'bad':'')+'">'+text+'</span></td><td class="'+(state==='converged'?'':'warning')+'">'+(status[state]||'—')+'</td></tr>';
+ }
+ el('comparisonTable').innerHTML=html+'</tbody>';
+}
 function renderMatrix(){
  const subset=rows.filter(row=>!el('scope').value||row.clip===el('scope').value);
  const cells=[];
@@ -101,10 +138,10 @@ function renderMatrix(){
    const group=subset.filter(row=>row.prior===prior&&row[dimension]===algorithm&&row.frames===frame);
    if(!group.length){html+='<td>—</td>';continue}
    const rms=prefix=>100*Math.sqrt(group.reduce((sum,row)=>sum+Number(row[prefix+el('metric').value])**2,0)/group.length);
-   const before=rms('before_'),after=rms(''),stage=el('stage').value;
+   const stage=el('stage').value, before=rms(stage==='edge'?'edge_':'before_'),after=rms('');
    const value=stage=='before'?before:after;
-   const text=(stage=='both'?format(before)+' → ':'')+format(value)+(group.some(failed)?' †':'');
-   const tooltip='校正前 '+format(before)+' cm → 校正後 '+format(after)+' cm'+(isCamera?'':'，成功擬合 '+group.filter(r=>r.status=='fitted').length+'/'+group.length);
+   const text=(stage=='both'||stage=='edge'?format(before)+' → ':'')+format(value)+(group.some(failed)?' †':'');
+   const tooltip=(stage==='edge'?'Edge-only ':'校正前 ')+format(before)+' cm → 校正後 '+format(after)+' cm'+(isCamera?'':'，成功擬合 '+group.filter(r=>r.status=='fitted').length+'/'+group.length);
    html+='<td class="value"><button title="'+tooltip+'">'+text+'</button></td>';
    cells.push({prior,[dimension]:algorithm,frames:frame,value});
   }

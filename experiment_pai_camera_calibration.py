@@ -28,6 +28,21 @@ def prepare_camera_evaluation(clip, truth):
     return moments, len(spins)
 
 
+def summarize_stages(report):
+    rows = []
+    for (prior, count), group in report.groupby(["prior", "frames"]):
+        stages = [("edge", "edge_"), ("joint", "")] if count else [("initial", "")]
+        for stage, prefix in stages:
+            row = dict(prior=prior, frames=count, stage=stage,
+                       rotation_deg=group[prefix + "rotation_deg"].mean(),
+                       translation_cm=100 * group[prefix + "translation_m"].mean(),
+                       joint_status=group.joint_status.iloc[0] if stage == "joint" else "n/a")
+            for metric in RMSE_COLUMNS:
+                row[metric.removesuffix("_m") + "_cm"] = 100 * np.sqrt((group[prefix + metric] ** 2).mean())
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def write_evaluation(clip, output, payload):
     if payload["clip"] != clip.name:
         raise ValueError("Saved experiment belongs to a different clip")
@@ -36,8 +51,8 @@ def write_evaluation(clip, output, payload):
     records = []
     for label, experiment in payload["experiments"].items():
         estimates = {0: experiment["prior"]}
-        estimates.update({int(count): result["camera_to_vehicle"]
-                          for count, result in experiment["results"].items()})
+        results = {int(count): result for count, result in experiment["results"].items()}
+        estimates.update({count: result["camera_to_vehicle"] for count, result in results.items()})
         for name, reference in truth.items():
             baseline = measure_error(np.asarray(estimates[0][name]), reference, moments[name])
             for count, matrices in estimates.items():
@@ -47,8 +62,18 @@ def write_evaluation(clip, output, payload):
                 for metric, before, after in zip(ERROR_COLUMNS, baseline, errors, strict=True):
                     record[f"before_{metric}"] = before
                     record[metric] = after
+                if count and "edge_camera_to_vehicle" in results[count]:
+                    edge_pose = np.asarray(results[count]["edge_camera_to_vehicle"][name])
+                    edge_errors = measure_error(edge_pose, reference, moments[name])
+                    record.update({"edge_" + key: value for key, value in zip(ERROR_COLUMNS, edge_errors, strict=True)})
+                    record["joint_status"] = results[count]["joint_status"]
                 records.append(record)
     report = pd.DataFrame(records)
+    if "joint_status" in report:
+        if report.loc[report.frames > 0, "joint_status"].isna().any():
+            raise ValueError("Incomplete edge estimates in saved calibration results")
+        comparison = summarize_stages(report)
+        comparison.to_csv(output / "comparison.csv", index=False)
     payload["evaluation"] = dict(sphere_radii_m=SPHERE_RADII, range_edges_m=RANGE_EDGES,
                                  range_weighting="uniform", spins=total,
                                  point_frame="offline_camera", field_of_view_filter=False,
@@ -70,7 +95,7 @@ def main():
     parser.add_argument("--rot_std", type=float, default=1.0, help="Per-axis rotation noise in degrees")
     parser.add_argument("--trans_std", type=float, default=.10, help="Per-axis position noise in metres")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", type=Path, default=Path("output/pai_camera_experiment"))
+    parser.add_argument("--output", type=Path, default=Path("output/pai_camera_all"))
     parser.add_argument("--report-only", action="store_true", dest="use_saved_results",
                         help="Re-evaluate existing results.json without running calibration")
     add_calibration_options(parser)

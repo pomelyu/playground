@@ -102,7 +102,7 @@ def project_points(points, pose, model):
     return pixels
 
 
-def read_frames(folder, scans, mask):
+def read_frames(folder, scans, mask, *, on_frame=None):
     times = read_table(folder / "frame_timestamps").sort_index().timestamp
     video = cv2.VideoCapture(str(next((folder / "video").glob("*.mp4"))))
     frames = {}
@@ -113,6 +113,8 @@ def read_frames(folder, scans, mask):
         if not is_loaded:
             raise RuntimeError(f"Cannot decode {folder} frame {frame}")
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if on_frame is not None:
+            on_frame(index, gray)
         edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 1), 45, 110)
         edges[mask != 0] = 0
         distances = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 5)
@@ -121,7 +123,8 @@ def read_frames(folder, scans, mask):
     return frames
 
 
-def fit_camera(samples, initial, model):
+def fit_camera(samples, initial, model, *, rotation_penalty=.001, translation_penalty=.005,
+               widths=(10, 4, 1.8), max_iterations=35, search_limit=3.):
     # Optimize in units of one degree and five centimetres. Keep the
     # candidate set fixed so moving points off screen cannot improve the score.
     observations = []
@@ -142,12 +145,13 @@ def fit_camera(samples, initial, model):
             pixels = project_points(points, pose, model)
             residual = map_coordinates(distances, pixels.T[::-1], order=1, cval=1000, output=float)
             scores.append(np.exp(-.5 * (residual / width) ** 2))
-        return -np.concatenate(scores).mean() + .001 * (offset[:3] @ offset[:3]) + .005 * (offset[3:] @ offset[3:])
+        return (-np.concatenate(scores).mean() + rotation_penalty * (offset[:3] @ offset[:3])
+                + translation_penalty * (offset[3:] @ offset[3:]))
 
     offset = np.zeros(6)
-    for width in (10, 4, 1.8):
-        result = minimize(compute_loss, offset, method="L-BFGS-B", bounds=[(-3, 3)] * 6,
-                          options={"eps": .0001, "maxiter": 35})
+    for width in widths:
+        result = minimize(compute_loss, offset, method="L-BFGS-B", bounds=[(-search_limit, search_limit)] * 6,
+                          options={"eps": .0001, "maxiter": max_iterations})
         offset = result.x
     return make_candidate(offset)
 
