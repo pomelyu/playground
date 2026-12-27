@@ -97,12 +97,36 @@ for(const [key,title] of Object.entries(filters)){
  values.forEach(value=>addOption(select,value,key=='clip'?clipName(value):label(value)));
  select.onchange=renderRecords;
 }
-const hasComparison=isCamera && columns.includes('edge_rotation_deg');
+const hasComparison=isCamera?columns.includes('edge_rotation_deg'):algorithms.length>0;
+if(!isCamera && hasComparison){
+ const panel=el('comparison');
+ panel.querySelector('h2').textContent='LiDAR 校正方法比較';
+ panel.querySelector('.note').textContent='改善率以基準方法為準，正值表示誤差降低。兩種方法使用相同片段，旋轉與平移取平均，RMSE 將均方誤差等權平均後開根號。擬合數顯示成功片段數 / 比較片段數，包含退回初始值的片段。';
+ const controls=document.createElement('div');
+ controls.className='filters';
+ panel.querySelector('.scroll').before(controls);
+ for(const [id,title] of [['compareClip','資料片段'],['referenceMethod','基準方法'],['targetMethod','比較方法']]){
+  const field=document.createElement('label'),select=document.createElement('select');
+  field.textContent=title;select.id=id;field.append(select);controls.append(field);
+  if(id==='compareClip'){
+   addOption(select,'','全部片段');
+   clips.forEach(clip=>addOption(select,clip,clipName(clip)));
+  }else{
+   if(id==='referenceMethod')addOption(select,'baseline','初始值');
+   algorithms.forEach(method=>addOption(select,method,label(method)));
+  }
+  select.onchange=renderComparison;
+ }
+ const target=algorithms.includes('icp-entropy-joint')?'icp-entropy-joint':algorithms.at(-1);
+ el('targetMethod').value=target;
+ const base=target.replace('-entropy-joint','');
+ el('referenceMethod').value=base!==target&&algorithms.includes(base)?base:algorithms.find(method=>method!==target)||'baseline';
+}
 if(hasComparison){
  el('comparison').hidden=false;
  const choices={...metrics,rotation_deg:'旋轉誤差',translation_m:'平移誤差'};
  for(const [key,title] of Object.entries(choices))addOption(el('compareMetric'),key,title);
- addOption(el('stage'),'edge','Edge-only → Joint');
+ if(isCamera)addOption(el('stage'),'edge','Edge-only → Joint');
  el('compareMetric').onchange=renderComparison;
  renderComparison();
 }
@@ -111,21 +135,48 @@ function renderComparison(){
  const isAngle=key==='rotation_deg',unit=isAngle?'°':' cm';
  const display=value=>value.toFixed(isAngle?3:2)+unit;
  const status={iteration_limit:'達上限',converged:'已收斂',edge_only:'僅邊緣'};
- let html='<thead><tr><th>先驗</th><th>幀數</th><th>初始值</th><th>Edge-only</th><th>Joint</th><th>改善率</th><th>Joint 狀態</th></tr></thead><tbody>';
+ const base=isCamera?'edge':el('referenceMethod').value;
+ const target=isCamera?'joint':el('targetMethod').value;
+ const baseTitle=isCamera?'Edge-only':escapeText(label(base));
+ const targetTitle=isCamera?'Joint':escapeText(label(target));
+ const showBase=base!=='baseline';
+ const headings=['先驗','幀數','初始值',...(showBase?[baseTitle]:[]),targetTitle,'改善率',
+                 isCamera?'Joint 狀態':'擬合數（基準 → 比較）'];
+ let html='<thead><tr>'+headings.map(title=>'<th>'+title+'</th>').join('')+'</tr></thead><tbody>';
+ function aggregate(group,prefix=''){
+  const values=group.map(row=>Number(row[prefix+key])*(isAngle?1:100));
+  const mean=values.reduce((sum,value)=>sum+(key in metrics?value**2:value),0)/values.length;
+  return key in metrics?Math.sqrt(mean):mean;
+ }
+ function fitCount(group){
+  if(group.every(row=>row.status==='single_spin'))return '單幀沿用初始值';
+  return group.filter(row=>row.status==='fitted').length+'/'+group.length;
+ }
  for(const prior of priors)for(const frame of frames){
-  const group=rows.filter(row=>row.prior===prior&&row.frames===frame);
-  if(!group.length)continue;
-  function aggregate(prefix){
-   const values=group.map(row=>Number(row[prefix+key])*(isAngle?1:100));
-   const mean=values.reduce((sum,value)=>sum+(key in metrics?value**2:value),0)/values.length;
-   return key in metrics?Math.sqrt(mean):mean;
+  const subset=rows.filter(row=>row.prior===prior&&row.frames===frame&&
+   (isCamera||!el('compareClip').value||row.clip===el('compareClip').value));
+  let group=subset,reference=subset;
+  if(!isCamera){
+   group=subset.filter(row=>row.algorithm===target);
+   if(showBase){
+    const byClip=new Map(subset.filter(row=>row.algorithm===base).map(row=>[row.clip,row]));
+    group=group.filter(row=>byClip.has(row.clip));
+    reference=group.map(row=>byClip.get(row.clip));
+   }else reference=group;
   }
-  const initial=aggregate('before_'),edge=aggregate('edge_'),joint=aggregate('');
-  const change=edge?100*(edge-joint)/edge:null;
+  if(!group.length)continue;
+  const initial=aggregate(group,'before_'),before=showBase?aggregate(reference,isCamera?'edge_':''):initial;
+  const after=aggregate(group);
+  const change=before?100*(before-after)/before:null;
   const text=change===null?'—':(change>0?'+':'')+change.toFixed(1)+'%';
   const state=group[0].joint_status;
-  html+='<tr><td>'+escapeText(label(prior))+'</td><td>'+Number(frame)+'</td><td>'+display(initial)+'</td><td>'+display(edge)+'</td><td><b>'+display(joint)+'</b></td><td><span class="badge '+(change<0?'bad':'')+'">'+text+'</span></td><td class="'+(state==='converged'?'':'warning')+'">'+(status[state]||'—')+'</td></tr>';
+  const warning=isCamera?state!=='converged':group.some(failed)||reference.some(failed);
+  const info=isCamera?(status[state]||'—'):(showBase?fitCount(reference):'初始值')+' → '+fitCount(group);
+  html+='<tr><td>'+escapeText(label(prior))+'</td><td>'+Number(frame)+'</td><td>'+display(initial)+'</td>'+
+    (showBase?'<td>'+display(before)+'</td>':'')+'<td><b>'+display(after)+'</b></td><td><span class="badge '+
+    (change<0?'bad':'')+'">'+text+'</span></td><td class="'+(warning?'warning':'')+'">'+info+'</td></tr>';
  }
+ if(!html.includes('<td>'))html+='<tr><td colspan="'+headings.length+'">沒有可配對的片段。</td></tr>';
  el('comparisonTable').innerHTML=html+'</tbody>';
 }
 function renderMatrix(){

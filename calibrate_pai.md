@@ -36,7 +36,7 @@ clip=data/pai/000525f6-3999-4812-9924-8adff40ca514
 
 Both commands calibrate every camera in the clip and read the fixed LiDAR pose from `sensor_extrinsics`
 and use offline camera intrinsics and egomotion. The calibration command defaults
-to raw camera poses. Pass `--initial output/pai_camera_experiment/noisy.json`
+to raw camera poses. Pass `--initial output/pai_camera_all/noisy.json`
 to supply camera poses. Any LiDAR entry in that file is ignored. The output
 file defaults to `output/pai_camera/calibration.json`.
 
@@ -47,7 +47,7 @@ starts independently from the same priors. This local optimizer searches up
 to 3 degrees and 15 cm per axis from each starting pose.
 
 The experiment writes `raw.json`, `noisy.json`, `results.json` and `errors.csv`
-to `output/pai_camera_experiment`. Zero frames denotes the initial pose.
+to `output/pai_camera_all`. Zero frames denotes the initial pose.
 Rotation error is the relative rotation angle. Signed yaw, pitch and roll use
 ZYX decomposition of the estimated rotation times the inverse reference rotation.
 Position errors are measured in vehicle coordinates.
@@ -64,7 +64,7 @@ Each camera experiment creates a self-contained `errors.html` next to
 Use the same `--output` directory as the original experiment. This refreshes
 the CSV, HTML and evaluation section of `results.json`. To rebuild only the
 HTML from an evaluated CSV, use
-`python build_lidar_report.py output/pai_camera_experiment/errors.csv`.
+`python build_lidar_report.py output/pai_camera_all/errors.csv`.
 
 The sphere metrics measure displacement RMSE over uniformly distributed
 directions at 10, 30 and 60 m. For the range metric, all LiDAR returns from
@@ -74,3 +74,40 @@ fixed raw LiDAR pose. Points outside the image are included. The five bands
 the mean squared displacement before taking the square root. These 3D metrics
 use metres in the CSV and centimetres in the report. Each estimate is paired
 with the initial pose for the same camera and prior.
+
+### Cross-view and temporal consistency
+
+The camera scripts first fit each camera to LiDAR edges. A second optimization
+jointly refines all camera poses. Its quadratic priors are the edge estimates.
+It uses mutual SIFT descriptor matches and fundamental-matrix RANSAC on
+undistorted rays. Cross-view pairs use different cameras at the same selected
+spin. Temporal pairs use consecutive selected spins from the same camera.
+Vehicle motion between actual image timestamps maps both rays into a common
+frame. A robust epipolar error penalizes inconsistent rays. The LiDAR pose
+stays fixed throughout.
+
+`CalibrationSettings` in `calibrate_pai_camera.py` defines the defaults for both
+commands. Run either with `--help` to see all overrides. For example,
+
+```sh
+.venv/bin/python calibrate_pai_camera.py --clip-dir "$clip" --frame-counts 10 \
+  --cross-view-weight 1 --temporal-weight 1 --anchor-rotation-deg 0.3 \
+  --anchor-translation-m 0.04 --angular-scale-deg 0.12
+```
+
+Weights apply per match. Set either weight to zero to disable that constraint,
+or both to zero for the original edge-only estimates. The anchor scales set
+the allowed motion per unit of the quadratic penalty. The joint stage limits
+each axis to three anchor scales. The angular scale controls the robust loss
+and RANSAC threshold. The angle gate rejects large errors at the edge poses.
+
+Each result stores `settings`, accepted `constraints` counts, `joint_status`,
+`edge_camera_to_vehicle` and final `camera_to_vehicle`. One spin has no
+temporal pairs. Wide time gaps, small baselines or little image overlap can
+leave few usable matches. With no usable pairs the edge poses are retained.
+
+The edge stage exposes the three distance-map widths in pixels, rotation
+and translation penalties, per-level iteration cap and search limit.
+One edge search unit corresponds to one degree or five centimetres.
+`--joint-search-limit` sets the second-stage bound in anchor units.
+`--min-baseline-m` excludes pairs with negligible camera displacement.

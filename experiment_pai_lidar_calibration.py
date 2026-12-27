@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from scipy.spatial.transform import Rotation
 
+from build_lidar_report import build_report
 from calibrate_pai_lidar import ALGORITHMS, LIDAR, calibrate_algorithms, read_table, select_spin_indices
 
 
@@ -121,6 +122,27 @@ def prepare_evaluation(clip, selections):
     return priors, moments
 
 
+def write_lidar_reports(report, csv_path):
+    """Export the detailed table and one equal-weight summary per method and selection."""
+    if report.duplicated(["clip", "prior", "frames", "algorithm"]).any():
+        raise ValueError("Duplicate LiDAR results for the same clip and configuration")
+    summary = []
+    for (prior, frames, algorithm), group in report.groupby(["prior", "frames", "algorithm"]):
+        row = dict(prior=prior, frames=frames, stage=algorithm, clip_count=len(group),
+                   fitted_clips=int((group.status == "fitted").sum()),
+                   status=",".join(sorted(group.status.unique())))
+        for metric in [*RMSE_COLUMNS, "rotation_deg", "translation_m"]:
+            key = metric.removesuffix("_m") + "_cm" if metric.endswith("_m") else metric
+            for prefix in ("before_", ""):
+                values = group[prefix + metric]
+                score = np.sqrt(np.mean(values ** 2)) if metric in RMSE_COLUMNS else values.mean()
+                row[prefix + key] = score * (100 if metric.endswith("_m") else 1)
+        summary.append(row)
+    report.to_csv(csv_path, index=False)
+    pd.DataFrame(summary).to_csv(csv_path.with_name("comparison.csv"), index=False)
+    print(build_report(csv_path))
+
+
 def parse_arguments(parser):
     parser.add_argument("--clip", "--clip-dir", "--pai-clip", type=Path, required=True)
     parser.add_argument("--counts", "--frame-counts", "--frame_counts", nargs="+",
@@ -193,7 +215,8 @@ def main():
                 errors = measure_error(np.asarray(result["lidar_to_vehicle"]), truth, moments)
                 records.append([name, algorithm, count, result["status"], result["matches"], *errors, result.get("shared_voxels")])
     report = add_initial_errors(pd.DataFrame(records, columns=columns))
-    report.to_csv(args.output / "errors.csv", index=False)
+    report.insert(0, "clip", args.clip.name)
+    write_lidar_reports(report, args.output / "errors.csv")
     payload = dict(clip=args.clip.name, seed=args.seed, trans_std=args.trans_std, rot_std=args.rot_std,
                    truth=truth.tolist(), experiments=experiments,
                    evaluation=dict(sphere_radii_m=SPHERE_RADII, range_edges_m=RANGE_EDGES,
