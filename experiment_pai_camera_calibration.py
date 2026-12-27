@@ -11,7 +11,7 @@ from build_lidar_report import build_report
 from calibrate_pai import LIDAR, perturb_pose, read_table
 from experiment_pai_lidar_calibration import (ERROR_COLUMNS, RANGE_EDGES, RMSE_COLUMNS,
                                                SPHERE_RADII, accumulate_range_moments, measure_error)
-from calibrate_pai_camera import calibrate_camera_sets, read_poses
+from calibrate_pai_camera import add_calibration_options, calibrate_camera_sets, get_settings, read_poses
 
 
 def prepare_camera_evaluation(clip, truth):
@@ -73,6 +73,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("output/pai_camera_experiment"))
     parser.add_argument("--report-only", action="store_true", dest="use_saved_results",
                         help="Re-evaluate existing results.json without running calibration")
+    add_calibration_options(parser)
     args = parser.parse_args()
     if args.use_saved_results:
         write_evaluation(args.clip, args.output, json.loads((args.output / "results.json").read_text()))
@@ -89,7 +90,7 @@ def main():
     priors = {label: {name: poses[name].tolist() for name in camera_names}
               for label, poses in (("raw", raw), ("noisy", noisy))}
     try:
-        results = calibrate_camera_sets(args.clip, args.counts, priors)
+        results = calibrate_camera_sets(args.clip, args.counts, priors, get_settings(args))
     except (ValueError, KeyError, RuntimeError, OSError, StopIteration) as error:
         parser.error(f"Cannot run experiment: {error or 'missing clip data'}")
     args.output.mkdir(parents=True, exist_ok=True)
