@@ -1,7 +1,7 @@
 """Refine a static lidar-to-vehicle pose using ICP, hand-eye calibration or voxel entropy."""
 import argparse
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 
@@ -12,8 +12,23 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation, Slerp
 
+from calibration_prior import GaussianPrior
 
 LIDAR = "lidar_top_360fov"
+# Normalize mean losses to the effective correspondence count used by ICP.
+EFFECTIVE_SAMPLES = 3000
+
+
+def add_prior_options(parser):
+    parser.add_argument("--prior-rotation-deg", type=float, help="Rotation prior sigma in degrees")
+    parser.add_argument("--prior-translation-m", type=float, help="Translation prior sigma in metres")
+    parser.add_argument("--prior-weight", type=float, default=1., help="Gaussian weight, zero disables it")
+
+
+def get_prior_settings(args, rotation_deg=.3, translation_m=.05):
+    return GaussianPrior(rotation_deg if args.prior_rotation_deg is None else args.prior_rotation_deg,
+                         translation_m if args.prior_translation_m is None else args.prior_translation_m,
+                         args.prior_weight)
 
 
 def read_table(folder):
@@ -129,21 +144,21 @@ def linearize_icp(scans, pairs, pose, radius):
     return information, gradient, matches
 
 
-def fit_lidar(scans, indices, initial):
+def fit_lidar(scans, indices, initial, *, regularizer=None):
     pairs = select_pairs(indices, scans)
     if not pairs:
         return initial, 0, "single_spin"
     pose = initial.copy()
-    # Prior scales limit drift in weakly observed directions, especially height.
-    scales = np.array([np.radians(.5)] * 3 + [.05] * 3)
     for radius in (1.2, .9, .7, .6, .5, .5, .5, .5):
         information, gradient, matches = linearize_icp(scans, pairs, pose, radius)
         if matches < 100:
             return initial, matches, "insufficient_overlap"
-        offset = np.r_[Rotation.from_matrix(pose[:3, :3] @ initial[:3, :3].T).as_rotvec(),
-                       pose[:3, 3] - initial[:3, 3]]
-        prior = np.diag((.05 / scales) ** 2) * max(1, matches / 3000)
-        step = -np.linalg.solve(information + prior, gradient + prior @ offset)
+        if regularizer is not None:
+            scale = .05**2 * max(1, matches / EFFECTIVE_SAMPLES)
+            regularizer.add_to_system(information, gradient, pose, initial, scale)
+        step, _, rank, _ = np.linalg.lstsq(information, -gradient, rcond=1e-10)
+        if rank < 6:
+            return initial, matches, "underdetermined"
         pose[:3, :3] = Rotation.from_rotvec(step[:3]).as_matrix() @ pose[:3, :3]
         pose[:3, 3] += step[3:]
     return pose, matches, "fitted"
@@ -197,9 +212,16 @@ def compute_motion_residuals(offset, vehicle_motions, lidar_motions, initial):
     return np.r_[angles.ravel() / np.radians(.1), translation.ravel() / .03]
 
 
-def solve_hand_eye(vehicle_motions, lidar_motions, initial):
-    solution = least_squares(compute_motion_residuals, np.zeros(6), loss="soft_l1",
-                             args=(vehicle_motions, lidar_motions, initial))
+def solve_hand_eye(vehicle_motions, lidar_motions, initial, regularizer=None):
+    def compute_residuals(offset):
+        errors = compute_motion_residuals(offset, vehicle_motions, lidar_motions, initial)
+        # Apply the original robust loss only to motion data, never to the Gaussian.
+        robust = errors * np.sqrt(2 / (np.hypot(1, errors) + 1))
+        if regularizer is None:
+            return robust
+        return np.r_[robust, regularizer.compute_residuals(update_pose(initial, offset), initial)]
+
+    solution = least_squares(compute_residuals, np.zeros(6))
     if not solution.success or np.linalg.matrix_rank(solution.jac, tol=1e-5) < 6:
         return None
     return update_pose(initial, solution.x)
@@ -251,14 +273,14 @@ def estimate_motion_pairs(scans, indices, initial, pairs):
     return np.asarray(vehicle_motions), np.asarray(lidar_motions), matches
 
 
-def fit_hand_eye(scans, indices, initial):
+def fit_hand_eye(scans, indices, initial, *, regularizer=None):
     pairs = select_pairs(indices, scans)
     if not pairs:
         return initial, 0, "single_spin"
     vehicle_motions, lidar_motions, matches = estimate_motion_pairs(scans, indices, initial, pairs)
     if len(vehicle_motions) < 2:
         return initial, matches, "insufficient_pairs"
-    pose = solve_hand_eye(vehicle_motions, lidar_motions, initial)
+    pose = solve_hand_eye(vehicle_motions, lidar_motions, initial, regularizer)
     if pose is None:
         return initial, matches, "underdetermined"
     return pose, matches, "fitted"
@@ -309,9 +331,9 @@ def linearize_entropy(points, rotations, world, groups, counts, noise):
     return information, gradient
 
 
-def fit_entropy(scans, indices, initial, *, joint_with=None):
+def fit_entropy(scans, indices, initial, *, joint_with=None, regularizer=None):
     """One shared pose update per scale. Joint modes use mean losses per
-    point and per motion or correspondence, without a separate pose prior.
+    point and per motion or correspondence, with an optional fixed Gaussian prior.
     """
     matches = 0 if joint_with else None
 
@@ -357,6 +379,9 @@ def fit_entropy(scans, indices, initial, *, joint_with=None):
                 scale = matches * .05**2
             information = information / len(selected) + extra_information / scale
             gradient = gradient / len(selected) + extra_gradient / scale
+        if regularizer is not None:
+            scale = (1 if joint_with else len(selected)) / EFFECTIVE_SAMPLES
+            regularizer.add_to_system(information, gradient, pose, initial, scale)
         step, _, rank, _ = np.linalg.lstsq(information, -gradient, rcond=1e-10)
         if rank < 6:
             return report(initial, len(counts), "underdetermined")
@@ -381,7 +406,7 @@ def select_spin_indices(frame_counts, total):
             if count > 1 else [total // 2])
 
 
-def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None):
+def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None, regularizer=GaussianPrior()):
     """Estimate one lidar-to-vehicle matrix. Start from identity unless an experiment supplies a prior."""
     clip = Path(clip_dir)
     spins = read_table(clip / LIDAR / "pointclouds").sort_values("spin_start_timestamp")
@@ -395,6 +420,8 @@ def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None):
             or not np.allclose(initial[:3, :3].T @ initial[:3, :3], np.eye(3), atol=1e-5)
             or np.linalg.det(initial[:3, :3]) < 0):
         raise ValueError("Expected a rigid 4x4 lidar-to-vehicle prior")
+    if np.array_equal(initial, np.eye(4)) or (regularizer is not None and regularizer.weight == 0):
+        regularizer = None
     trajectory = read_table(clip / "egomotion.offline" / "egomotion.offline")
     interpolate_poses = build_motion_model(trajectory)
     scans = {index: prepare_scan(spins.iloc[index], dimensions, initial, interpolate_poses)
@@ -402,16 +429,16 @@ def calibrate_algorithms(clip_dir, frame_counts, algorithms, *, prior=None):
     results = {}
     for algorithm in algorithms:
         solver = ALGORITHMS[algorithm]
-        pose, support, status = solver(scans, indices, initial)
+        pose, support, status = solver(scans, indices, initial, regularizer=regularizer)
         if not isinstance(support, dict):
             support = dict(matches=support)
         results[algorithm] = dict(algorithm=algorithm, spin_indices=indices, lidar_to_vehicle=pose.tolist(),
-                                  status=status, **support)
+                                  status=status, gaussian_prior=asdict(regularizer) if regularizer else None, **support)
     return results
 
 
-def calibrate_lidar(clip_dir, frame_counts, *, prior=None, algorithm="icp"):
-    return calibrate_algorithms(clip_dir, frame_counts, [algorithm], prior=prior)[algorithm]
+def calibrate_lidar(clip_dir, frame_counts, *, prior=None, algorithm="icp", regularizer=GaussianPrior()):
+    return calibrate_algorithms(clip_dir, frame_counts, [algorithm], prior=prior, regularizer=regularizer)[algorithm]
 
 
 def main():
@@ -419,9 +446,13 @@ def main():
     parser.add_argument("--clip-dir", type=Path, required=True)
     parser.add_argument("--algorithm", choices=sorted(ALGORITHMS), default="icp")
     parser.add_argument("--frame-counts", required=True, help="Number of evenly sampled spins or all")
+    parser.add_argument("--initial", type=Path, help="JSON keyed by lidar sensor name")
+    add_prior_options(parser)
     args = parser.parse_args()
     try:
-        result = calibrate_lidar(args.clip_dir, args.frame_counts, algorithm=args.algorithm)
+        initial = json.loads(args.initial.read_text())[LIDAR] if args.initial else None
+        result = calibrate_lidar(args.clip_dir, args.frame_counts, prior=initial, algorithm=args.algorithm,
+                                 regularizer=get_prior_settings(args))
     except (ValueError, KeyError, OSError, StopIteration) as error:
         parser.error(f"Cannot calibrate {args.clip_dir}: {error or 'missing clip data'}")
     payload = dict(clip=args.clip_dir.name, frame_counts=len(result["spin_indices"]), **result)

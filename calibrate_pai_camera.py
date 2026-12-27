@@ -11,6 +11,7 @@ from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 from scipy.spatial.transform import Rotation
 
+from calibration_prior import GaussianPrior
 from calibrate_pai import (LIDAR, build_motion_model, build_pose, extract_scan,
                            fit_camera, perturb_pose, read_frames, read_table, transform_returns)
 
@@ -34,6 +35,9 @@ def validate_camera_pose(matrix):
 
 @dataclass(frozen=True)
 class CalibrationSettings:
+    prior_rotation_deg: float = .3
+    prior_translation_m: float = .05
+    prior_weight: float = 1.
     edge_rotation_penalty: float = .001
     edge_translation_penalty: float = .005
     edge_coarse_px: float = 10.
@@ -149,7 +153,7 @@ def compute_epipolar_errors(first_pose, second_pose, first_rays, second_rays):
     return projections / np.maximum(lengths, 1e-10)
 
 
-def refine_rig(result, constraints, settings):
+def refine_rig(result, constraints, settings, *, initial, regularizer):
     anchors = {name: np.asarray(matrix) for name, matrix in result["camera_to_vehicle"].items()}
     names = list(anchors)
     counts = {kind: dict(pairs=0, matches=0) for kind in ("cross_view", "temporal")}
@@ -167,6 +171,11 @@ def refine_rig(result, constraints, settings):
         accepted.append((kind, first, second, motion, left[is_valid], right[is_valid]))
     result["constraints"] = counts
     result["settings"] = asdict(settings)
+    result["settings"].update(prior_rotation_deg=regularizer.rotation_deg,
+                              prior_translation_m=regularizer.translation_m, prior_weight=regularizer.weight)
+    result["gaussian_prior"] = asdict(regularizer) if regularizer.weight else None
+    result["prior_camera_to_vehicle"] = {name: pose.tolist() for name, pose in initial.items()}
+    prior_names = [name for name in names if regularizer.weight and not np.array_equal(initial[name], np.eye(4))]
     result["edge_camera_to_vehicle"] = result["camera_to_vehicle"]
     if not accepted:
         result["joint_status"] = "edge_only"
@@ -180,6 +189,7 @@ def refine_rig(result, constraints, settings):
     def compute_residuals(offsets):
         poses = build_candidates(offsets)
         residuals = [offsets]
+        residuals.extend(regularizer.compute_residuals(poses[name], initial[name]) for name in prior_names)
         for kind, first, second, motion, left, right in accepted:
             errors = compute_epipolar_errors(poses[first], motion @ poses[second], left, right)
             scaled = errors / np.radians(settings.angular_scale_deg)
@@ -189,9 +199,14 @@ def refine_rig(result, constraints, settings):
         return np.concatenate(residuals)
 
     size = 6 * len(names)
-    pattern = lil_matrix((size + sum(len(pair[4]) for pair in accepted), size), dtype=int)
+    prior_end = size + 6 * len(prior_names)
+    pattern = lil_matrix((prior_end + sum(len(pair[4]) for pair in accepted), size), dtype=int)
     pattern.setdiag(1)
-    start = size
+    for index, name in enumerate(prior_names):
+        start = size + index * 6
+        column = names.index(name) * 6
+        pattern[start:start + 6, column:column + 6] = 1
+    start = prior_end
     for _, first, second, _, left, _ in accepted:
         for name in (first, second):
             column = names.index(name) * 6
@@ -203,13 +218,15 @@ def refine_rig(result, constraints, settings):
     result["camera_to_vehicle"] = {name: pose.tolist() for name, pose in build_candidates(solution.x).items()}
 
 
-def calibrate_camera_sets(clip_dir, counts, priors, settings=CalibrationSettings()):
+def calibrate_camera_sets(clip_dir, counts, priors, settings=CalibrationSettings(), *, noisy_prior=None):
     """Reuse motion-compensated returns and distance maps across priors and joint fits."""
     clip = Path(clip_dir)
     raw = read_poses(clip, "sensor_extrinsics")
     lidar = raw[LIDAR]
     intrinsics = read_table(clip / "camera_intrinsics.offline").loc[clip.name]
     names = intrinsics.index.tolist()
+    default_prior = GaussianPrior(settings.prior_rotation_deg, settings.prior_translation_m, settings.prior_weight)
+    regularizers = {label: noisy_prior if label == "noisy" and noisy_prior else default_prior for label in priors}
     initial = {}
     for label, poses in priors.items():
         source = raw if poses is None else poses
@@ -246,10 +263,18 @@ def calibrate_camera_sets(clip_dir, counts, priors, settings=CalibrationSettings
             observations = [samples[index] for index in selected]
             for label, poses in initial.items():
                 result = results[label][count]
+                regularizer = regularizers[label]
+                # The edge objective is a mean score. Convert the Gaussian to
+                # offset units (1 degree, 5 cm) for 1000 effective edge samples.
+                rotation_penalty = settings.edge_rotation_penalty
+                translation_penalty = settings.edge_translation_penalty
+                if not np.array_equal(poses[name], np.eye(4)):
+                    rotation_penalty += .5 * regularizer.weight / (1000 * regularizer.rotation_deg**2)
+                    translation_penalty += .5 * regularizer.weight * (.05 / regularizer.translation_m)**2 / 1000
                 pose = fit_camera(
                     observations, poses[name], model,
-                    rotation_penalty=settings.edge_rotation_penalty,
-                    translation_penalty=settings.edge_translation_penalty,
+                    rotation_penalty=rotation_penalty,
+                    translation_penalty=translation_penalty,
                     widths=(settings.edge_coarse_px, settings.edge_medium_px, settings.edge_fine_px),
                     max_iterations=settings.edge_max_iterations, search_limit=settings.edge_search_limit,
                 )
@@ -260,7 +285,8 @@ def calibrate_camera_sets(clip_dir, counts, priors, settings=CalibrationSettings
     for count, selected in selections.items():
         constraints = collect_constraints(names, selected, features, timestamps, interpolate_poses, settings, cache)
         for label in initial:
-            refine_rig(results[label][count], constraints, settings)
+            refine_rig(results[label][count], constraints, settings, initial=initial[label],
+                       regularizer=regularizers[label])
     return results
 
 

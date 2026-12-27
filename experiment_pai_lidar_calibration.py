@@ -11,7 +11,8 @@ import pandas as pd
 from scipy.spatial.transform import Rotation
 
 from build_lidar_report import build_report
-from calibrate_pai_lidar import ALGORITHMS, LIDAR, calibrate_algorithms, read_table, select_spin_indices
+from calibrate_pai_lidar import (ALGORITHMS, LIDAR, add_prior_options, calibrate_algorithms,
+                                 get_prior_settings, read_table, select_spin_indices)
 
 
 def build_pose(rotation, translation):
@@ -165,9 +166,14 @@ def main():
     parser.add_argument("--rot_std", type=float, default=1.0, help="Per-axis rotation vector std in degrees")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, default=Path("output/pai_lidar_experiment"))
+    add_prior_options(parser)
     args = parse_arguments(parser)
     if not all(np.isfinite(value) and value >= 0 for value in (args.rot_std, args.trans_std)):
         parser.error("Noise standard deviations must be finite and nonnegative")
+    try:
+        noisy_prior = get_prior_settings(args, max(args.rot_std, 1e-6), max(args.trans_std, 1e-6))
+    except ValueError as error:
+        parser.error(str(error))
     extrinsics = read_table(args.clip / "sensor_extrinsics.offline").loc[args.clip.name]
     row = extrinsics.loc[LIDAR]
     truth = build_pose(Rotation.from_quat(row[["qx", "qy", "qz", "qw"]].values),
@@ -206,7 +212,8 @@ def main():
     def run_comparison(job):
         name, count, prior = job
         print(f"Calibrating {name} with {count} spins", flush=True)
-        return calibrate_algorithms(args.clip, count, args.algorithm, prior=prior)
+        return calibrate_algorithms(args.clip, count, args.algorithm, prior=prior,
+                                    regularizer=noisy_prior if name == "noisy" else None)
 
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         for (name, count, _), results in zip(jobs, executor.map(run_comparison, jobs)):

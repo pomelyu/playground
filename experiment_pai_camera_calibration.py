@@ -7,6 +7,7 @@ import DracoPy
 import numpy as np
 import pandas as pd
 
+from calibration_prior import GaussianPrior
 from build_lidar_report import build_report
 from calibrate_pai import LIDAR, perturb_pose, read_table
 from experiment_pai_lidar_calibration import (ERROR_COLUMNS, RANGE_EDGES, RMSE_COLUMNS,
@@ -99,6 +100,7 @@ def main():
     parser.add_argument("--report-only", action="store_true", dest="use_saved_results",
                         help="Re-evaluate existing results.json without running calibration")
     add_calibration_options(parser)
+    parser.set_defaults(prior_rotation_deg=None, prior_translation_m=None)
     args = parser.parse_args()
     if args.use_saved_results:
         write_evaluation(args.clip, args.output, json.loads((args.output / "results.json").read_text()))
@@ -115,7 +117,15 @@ def main():
     priors = {label: {name: poses[name].tolist() for name in camera_names}
               for label, poses in (("raw", raw), ("noisy", noisy))}
     try:
-        results = calibrate_camera_sets(args.clip, args.counts, priors, get_settings(args))
+        noisy_prior = GaussianPrior(
+            max(args.rot_std, 1e-6) if args.prior_rotation_deg is None else args.prior_rotation_deg,
+            max(args.trans_std, 1e-6) if args.prior_translation_m is None else args.prior_translation_m,
+            args.prior_weight)
+        if args.prior_rotation_deg is None:
+            args.prior_rotation_deg = GaussianPrior().rotation_deg
+        if args.prior_translation_m is None:
+            args.prior_translation_m = GaussianPrior().translation_m
+        results = calibrate_camera_sets(args.clip, args.counts, priors, get_settings(args), noisy_prior=noisy_prior)
     except (ValueError, KeyError, RuntimeError, OSError, StopIteration) as error:
         parser.error(f"Cannot run experiment: {error or 'missing clip data'}")
     args.output.mkdir(parents=True, exist_ok=True)

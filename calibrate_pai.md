@@ -111,3 +111,28 @@ and translation penalties, per-level iteration cap and search limit.
 One edge search unit corresponds to one degree or five centimetres.
 `--joint-search-limit` sets the second-stage bound in anchor units.
 `--min-baseline-m` excludes pairs with negligible camera displacement.
+
+## Gaussian pose priors
+
+The dedicated camera and LiDAR calibration scripts and their experiment
+drivers accept `--prior-rotation-deg`, `--prior-translation-m` and
+`--prior-weight`. For a known starting pose the default standard deviations
+are 0.3 degrees and 0.05 m per axis, with weight 1. Noisy trials default to
+the injected noise standard deviations (floored at 1e-6 in each unit).
+Explicit prior options override these defaults. Identity and the LiDAR
+experiment's height-only initialization have no six-axis Gaussian prior.
+The standalone LiDAR script accepts `--initial` with a JSON mapping from
+the LiDAR sensor name to its 4x4 pose.
+
+The penalty is half the weight times the sum of squared normalized rotation
+vector and translation differences from the original pose. The camera joint
+stage keeps that reference fixed even when the edge stage moves the pose.
+The existing edge penalties, edge-to-joint anchor and search bounds remain.
+Use `--prior-weight 0` to disable the Gaussian term alone. ICP previously
+applied a fixed penalty even to identity starts. It now uses the configurable
+prior only for known poses. No sparsity penalty is applied.
+
+The mean edge score uses 1000 effective samples and the mean LiDAR losses
+use 3000 to scale the prior relative to the data. These are heuristic weights.
+Hand-eye and joint image residuals use summed losses. The Gaussian is a soft
+constraint and does not guarantee a maximum deviation.
