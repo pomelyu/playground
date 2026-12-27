@@ -74,11 +74,15 @@ if(isCamera){
 }
 const names={raw:'Raw',estimated:'已估計',identity:'Identity','identity+estimate_ground':'Identity + Ground',noisy:'Noisy',baseline:'Baseline',
  icp:'ICP','hand-eye':'Hand-Eye',entropy:'Entropy','hand-eye-entropy-joint':'Hand-Eye + Entropy','icp-entropy-joint':'ICP + Entropy',
- initial:'初始值',fitted:'已擬合',single_spin:'單幀',insufficient_overlap:'重疊不足',insufficient_pairs:'配對不足',underdetermined:'約束不足'};
+ iteration_limit:'達上限',line_search_failed:'線搜尋中止',initial:'初始值',fitted:'已擬合',single_spin:'單幀',insufficient_overlap:'重疊不足',insufficient_pairs:'配對不足',underdetermined:'約束不足'};
 const label=value=>names[value]||value;
 const escapeText=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const metrics={'range_stratified_rmse_3_65m_uniform_m':'分層 RMSE · 3–65 m','sphere_rmse_10m_m':'Sphere RMSE · 10 m','sphere_rmse_30m_m':'Sphere RMSE · 30 m','sphere_rmse_60m_m':'Sphere RMSE · 60 m'};
 const clips=unique('clip'), priors=unique('prior'), algorithms=unique(dimension).filter(x=>x!='baseline');
+const hasFixedCameras=algorithms.includes('ICP + Offline cameras');
+if(hasFixedCameras){
+ el('matrixNote').textContent='† 表示至少一個片段未確認收斂，保留最後估計值。單幀的 ICP 欄為初始值，相機方法僅使用影像邊緣及先驗。';
+}
 const frames=unique('frames').filter(x=>x!='0').sort((a,b)=>a-b);
 const failed=row=>!['single_spin','initial','fitted','estimated'].includes(row.status);
 const format=value=>Number(value).toFixed(2);
@@ -102,6 +106,7 @@ if(!isCamera && hasComparison){
  const panel=el('comparison');
  panel.querySelector('h2').textContent='LiDAR 校正方法比較';
  panel.querySelector('.note').textContent='改善率以基準方法為準，正值表示誤差降低。兩種方法使用相同片段，旋轉與平移取平均，RMSE 將均方誤差等權平均後開根號。擬合數顯示成功片段數 / 比較片段數，包含退回初始值的片段。';
+ if(hasFixedCameras)panel.querySelector('.note').textContent='固定七台相機外參，以 LiDAR 的 3D 位移誤差評估。改善率以所選基準為準，正值表示誤差降低。未收斂的最後估計值也計入比較。';
  const controls=document.createElement('div');
  controls.className='filters';
  panel.querySelector('.scroll').before(controls);
@@ -227,7 +232,7 @@ function renderRecords(){
  if(order)visible.sort((a,b)=>direction*(order in metrics||order=='frames'?a[order]-b[order]:a[order].localeCompare(b[order])));
  el('count').textContent=visible.length+' / '+rows.length;
  el('export').disabled=!visible.length;
- el('summary').textContent=isCamera?'RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序':'已擬合 '+visible.filter(row=>row.status=='fitted').length+'　·　退回初始值 '+visible.filter(failed).length+'　·　RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序';
+ el('summary').textContent=isCamera?'RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序':'已擬合 '+visible.filter(row=>row.status=='fitted').length+(hasFixedCameras?'　·　未確認收斂 ':'　·　退回初始值 ')+visible.filter(failed).length+'　·　RMSE 顯示校正前 → 校正後 (cm)，按校正後數值排序';
  el('head').innerHTML='<tr><th>外參</th>'+Object.entries(headings).map(([key,title])=>'<th><button data-key="'+key+'">'+title+(order==key?(direction>0?' ↑':' ↓'):'')+'</button></th>').join('')+'</tr>';
  el('head').querySelectorAll('button').forEach(button=>button.onclick=()=>{
   const key=button.dataset.key;direction=order==key?-direction:1;order=key;renderRecords();

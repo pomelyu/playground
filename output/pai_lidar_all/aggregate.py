@@ -2,13 +2,14 @@
 import json
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT.resolve().parents[1]))
-from experiment_pai_lidar_calibration import RMSE_COLUMNS as METRICS, RMSE_PAIRS, add_initial_errors
+from experiment_pai_lidar_calibration import RMSE_COLUMNS as METRICS, RMSE_PAIRS, add_initial_errors, write_lidar_reports
 
 LABELS = ['sphere_10m_cm','sphere_30m_cm','sphere_60m_cm','range_uniform_3_65m_cm']
 KEYS = ['prior','frames','algorithm']
@@ -20,6 +21,12 @@ def read_scores(clip):
     if directory.joinpath('results.json').exists():
         scores = pd.read_csv(directory/'errors.csv')
         sources = [json.loads((directory/'results.json').read_text())]
+    elif not (ROOT.parent/'pai_lidar_joint/comparison.csv').exists():
+        with ZipFile(ROOT.parent/'previous_experiments.zip') as archive:
+            with archive.open('pai_lidar_joint/comparison.csv') as source:
+                scores = pd.read_csv(source)
+            sources = [json.loads(archive.read(f'{name}/results.json'))
+                       for name in ('pai_lidar_joint','pai_lidar_entropy','pai_lidar_comparison')]
     else:
         scores = pd.read_csv(ROOT.parent/'pai_lidar_joint/comparison.csv')
         sources = [json.loads((ROOT.parent/name/'results.json').read_text())
@@ -45,13 +52,15 @@ def read_scores(clip):
         for radius,column in zip([10,30,60],METRICS):
             expected = np.sqrt(np.sum(difference[:3,3]**2)+radius**2*np.sum(difference[:3,:3]**2)/3)
             np.testing.assert_allclose(expected,getattr(row,column),atol=1e-9)
+    if 'clip' in scores:
+        assert scores.pop('clip').eq(clip.name).all()
     scores.insert(0,'clip',clip.name)
     return add_initial_errors(scores.drop(columns=scores.filter(regex="^before_").columns))
 
 
 def main():
     scores = pd.concat([read_scores(clip) for clip in sorted(Path('data/pai').iterdir()) if clip.is_dir()],ignore_index=True)
-    scores.to_csv(ROOT/'all_errors.csv',index=False)
+    write_lidar_reports(scores, ROOT/'all_errors.csv')
     compact = scores[['clip', *KEYS,'status']].copy()
     paired_labels = [label for metric in LABELS for label in (f"before_{metric}", metric)]
     compact[paired_labels] = scores[RMSE_PAIRS].values * 100
